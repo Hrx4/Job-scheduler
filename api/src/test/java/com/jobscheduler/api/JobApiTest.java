@@ -53,6 +53,8 @@ class JobApiTest {
 
     @Autowired
     TestRestTemplate rest;
+    @Autowired
+    org.springframework.jdbc.core.JdbcTemplate jdbc;
 
     @Test
     void oneTimeJobRunsToSuccess() {
@@ -174,6 +176,29 @@ class JobApiTest {
         post("/api/v1/jobs/" + jobId + "/cancel", null, null);
     }
 
+    /** Resume policy: a fire time that passed while paused is skipped, not fired late. */
+    @Test
+    void resumeSkipsFireTimesMissedWhilePaused() {
+        String jobId = post("/api/v1/jobs", null, """
+                {"type": "GENERATE_REPORT", "payload": {"durationMs": 10},
+                 "schedule": {"kind": "CRON", "cron": "0 0 * * * *"}}""").getBody().get("jobId").asText();
+        post("/api/v1/jobs/" + jobId + "/pause", null, null);
+
+        // Pretend 3 hours passed while paused: the pending run's fire time is now in the past.
+        String missedRunId = latestRun(jobId).get("runId").asText();
+        jdbc.update("UPDATE job_run SET due_at = now() - interval '3 hours', "
+                + "next_attempt_at = now() - interval '3 hours' WHERE id = ?::uuid", missedRunId);
+
+        JsonNode resumed = post("/api/v1/jobs/" + jobId + "/resume", null, null).getBody();
+        Instant nextRunAt = Instant.parse(resumed.get("nextRunAt").asText());
+        assertThat(nextRunAt).isAfter(Instant.now()).isBefore(Instant.now().plus(1, ChronoUnit.HOURS));
+
+        // Give the local worker time to run it if it were wrongly still pending.
+        await().during(1, SECONDS).atMost(3, SECONDS).until(() -> runStatus(jobId, missedRunId).equals("CANCELLED"));
+        assertThat(succeededRuns(jobId)).isZero();
+        post("/api/v1/jobs/" + jobId + "/cancel", null, null);
+    }
+
     @Test
     void cancelledJobNeverRuns() {
         String jobId = post("/api/v1/jobs", null, """
@@ -251,6 +276,15 @@ class JobApiTest {
 
     private JsonNode firstRun(String jobId) {
         return get("/api/v1/jobs/" + jobId + "/runs").getBody().get(0);
+    }
+
+    private String runStatus(String jobId, String runId) {
+        for (JsonNode run : get("/api/v1/jobs/" + jobId + "/runs?limit=200").getBody()) {
+            if (run.get("runId").asText().equals(runId)) {
+                return run.get("status").asText();
+            }
+        }
+        throw new AssertionError("run not found: " + runId);
     }
 
     private int succeededRuns(String jobId) {

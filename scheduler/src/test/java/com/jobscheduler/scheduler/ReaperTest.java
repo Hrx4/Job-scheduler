@@ -105,9 +105,11 @@ class ReaperTest {
     /** The rows a crashed worker leaves: RUNNING, expired lease, attempt started but never finished. */
     private JobRun runHeldByDeadWorker(int maxRetries, int attempt) {
         JobRun run = insertRun(maxRetries);
+        // Attempt row first: once the lease is expired the reaper (every 200 ms) may grab the run at once,
+        // and it can only close an attempt that already exists. Reverse order made this test flaky.
+        attempts.start(run.id(), attempt, "dead-worker");
         jdbc.update("UPDATE job_run SET status = 'RUNNING', lease_owner = 'dead-worker', attempt_count = ?, "
                 + "lease_expires_at = now() - interval '1 second' WHERE id = ?", attempt, run.id());
-        attempts.start(run.id(), attempt, "dead-worker");
         return run;
     }
 

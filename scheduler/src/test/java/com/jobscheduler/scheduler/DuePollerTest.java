@@ -93,6 +93,23 @@ class DuePollerTest {
         assertThat(next.dueAt().getMinute()).isZero();
     }
 
+    /** Misfire policy: scheduler was down through 5 hourly fire times -> fire once now, no backlog of 5. */
+    @Test
+    void missedFireTimesFireOnceThenSkipToFuture() {
+        JobRun overdue = insertJobWithRun("0 0 * * * *", JobStatus.ACTIVE, Times.now().minusHours(5));
+
+        await().atMost(Duration.ofSeconds(10)).until(() -> status(overdue) == RunStatus.QUEUED);
+        await().during(Duration.ofMillis(500)).atMost(Duration.ofSeconds(3)) // let more polls pass
+                .until(() -> runs.findByJobId(overdue.jobId(), 10).size() == 2);
+
+        List<JobRun> all = runs.findByJobId(overdue.jobId(), 10);
+        JobRun next = all.get(0);
+        assertThat(all.get(1).id()).isEqualTo(overdue.id());   // the overdue run fires once
+        assertThat(next.status()).isEqualTo(RunStatus.PENDING);
+        assertThat(next.dueAt()).isAfter(Times.now())          // the 4 other missed hours are skipped
+                .isBeforeOrEqualTo(Times.now().plusHours(1));
+    }
+
     @Test
     void futureAndPausedRunsAreNotQueued() {
         JobRun future = insertJobWithRun(null, JobStatus.ACTIVE, Times.now().plusHours(1));
