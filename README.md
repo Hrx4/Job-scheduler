@@ -13,6 +13,7 @@ Stack: Java 21, Spring Boot 3, PostgreSQL, Kafka, Redis, Docker Compose, Prometh
 | `api`       | REST API, idempotency keys, runs Flyway on startup           | 8080 |
 | `scheduler` | Polls due runs (SKIP LOCKED) → Kafka, reaper, cron next-run  | 8081 |
 | `worker`    | Consumes runs, claims, runs handler, heartbeats, fencing     | 8082 |
+| `e2e`       | Test only: api + scheduler + worker in one JVM, real Postgres + Kafka | – |
 
 ## How a job flows
 
@@ -63,6 +64,12 @@ That is the weeks 1–2 mode, and the API tests use it.
 | Prometheus | http://localhost:9090 (scrapes services run from Maven on the host) |
 | Grafana    | http://localhost:3000 (admin / admin) |
 
+Each service reads its own config file: `api.yml`, `scheduler.yml`, `worker.yml` (not `application.yml`), so
+all three can share one classpath in the e2e test. Runnable jars are `*-exec.jar`.
+
+Tests: `mvn install` runs everything (unit, per-service Testcontainers tests, then `e2e`). Docker must be running,
+otherwise the container tests are skipped, not failed.
+
 Design decisions and measured results: [DECISIONS.md](DECISIONS.md).
 
 ## API
@@ -109,5 +116,5 @@ Cron uses Spring's 6-field format: `second minute hour day-of-month month day-of
 | 1–2 ✅ | API, three tables (Flyway), single in-process worker, Docker Compose       | Jobs durable and queryable      |
 | 3–4 ✅ | Scheduler poller (SKIP LOCKED), Kafka, many workers, retries, DEAD state   | Survive failures, scale out     |
 | 5–6 ✅ | Claim + fencing, heartbeats, reaper, timeouts; Redis lock variant          | No double run, crash recovery   |
-| 7     | Cron, misfire policy, pause/resume, idempotency keys; Testcontainers tests | Recurring jobs, safe retries    |
+| 7 ✅  | Cron, misfire policy, pause/resume, idempotency keys; Testcontainers tests | Recurring jobs, safe retries    |
 | 8     | Metrics, Grafana dashboard, k6 load test, chaos test                       | Measured numbers                |

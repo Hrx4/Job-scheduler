@@ -30,6 +30,7 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 @SpringBootTest(
         webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
         properties = {
+                "spring.config.name=api",
                 "local-worker.enabled=true", // API tests run jobs in-process, no Kafka needed
                 "local-worker.poll-interval-ms=100",
                 "jobs.lease-seconds=2",            // short lease + fast heartbeat so tests run in seconds

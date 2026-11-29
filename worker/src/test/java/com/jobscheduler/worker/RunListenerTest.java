@@ -33,7 +33,7 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.kafka.KafkaContainer;
 
 /** The scheduler is not running here: the test plays its part by marking runs QUEUED and publishing runIds. */
-@SpringBootTest(properties = {"jobs.retry.base-ms=60000", "jobs.retry.cap-ms=60000"})
+@SpringBootTest(properties = {"spring.config.name=worker", "jobs.retry.base-ms=60000", "jobs.retry.cap-ms=60000"})
 @Testcontainers(disabledWithoutDocker = true)
 @Import(RunListenerTest.Containers.class)
 class RunListenerTest {

@@ -2,7 +2,7 @@ package com.jobscheduler.scheduler;
 
 import com.jobscheduler.common.messaging.Topics;
 import org.apache.kafka.clients.admin.NewTopic;
-import org.springframework.boot.SpringApplication;
+import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.context.annotation.Bean;
 import org.springframework.kafka.config.TopicBuilder;
@@ -16,8 +16,11 @@ import org.springframework.scheduling.annotation.EnableScheduling;
 @EnableScheduling
 public class SchedulerApplication {
 
+    /** Loads scheduler.yml, not application.yml, so all three services can share one classpath (e2e test). */
+    public static final String CONFIG = "spring.config.name=scheduler";
+
     public static void main(String[] args) {
-        SpringApplication.run(SchedulerApplication.class, args);
+        new SpringApplicationBuilder(SchedulerApplication.class).properties(CONFIG).run(args);
     }
 
     /** Created on startup if missing. Partition count caps worker parallelism. */

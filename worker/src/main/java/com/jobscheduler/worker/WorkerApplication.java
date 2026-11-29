@@ -1,6 +1,6 @@
 package com.jobscheduler.worker;
 
-import org.springframework.boot.SpringApplication;
+import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.context.annotation.Bean;
 import org.springframework.kafka.listener.CommonErrorHandler;
@@ -15,8 +15,11 @@ import org.springframework.util.backoff.FixedBackOff;
         "com.jobscheduler.common.handlers"})
 public class WorkerApplication {
 
+    /** Loads worker.yml, not application.yml, so all three services can share one classpath (e2e test). */
+    public static final String CONFIG = "spring.config.name=worker";
+
     public static void main(String[] args) {
-        SpringApplication.run(WorkerApplication.class, args);
+        new SpringApplicationBuilder(WorkerApplication.class).properties(CONFIG).run(args);
     }
 
     /**

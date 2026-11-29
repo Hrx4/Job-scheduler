@@ -26,6 +26,7 @@ One entry per decision, written when it is made. Each answers: problem, options,
 | 016 | Kafka message carries only the `runId` | Accepted |
 | 017 | Worker: claim on the consumer thread, run on a handler pool, nack when full | Accepted |
 | 018 | Heartbeat doubles as the cancel checkpoint; lost ownership interrupts the handler | Accepted |
+| 019 | End-to-end test runs all three Spring apps in one JVM, not Docker images | Accepted |
 
 ---
 
@@ -203,3 +204,15 @@ One entry per decision, written when it is made. Each answers: problem, options,
 - **Decision:** `RunExecutor` waits on the handler in heartbeat-sized slices. After each slice it either times out (`TIMED_OUT`), extends the lease, or interrupts the handler and records `ABANDONED`. A DB error during a heartbeat counts as "still ours" and is retried next beat. With 30 s lease / 10 s beat, two missed beats are survivable.
 - **Trade-off:** stopping relies on the handler responding to interrupts. Blocking I/O that ignores interrupts keeps running, but its result is still discarded by the fenced completion. Cancel latency is up to one heartbeat interval (10 s). The lease and heartbeat values are tuned in ADR-009.
 - **Verified:** with a 2 s lease and 300 ms beat, a 4 s job kept its lease (`lease_expires_at` moved forward) and succeeded with 1 attempt. Cancelling a running 30 s job recorded `ABANDONED` within 3 s (`JobApiTest`).
+
+### ADR-019: End-to-end test runs all three Spring apps in one JVM
+- **Context:** each module's tests fake its neighbours: api tests use the in-process local worker, scheduler tests read Kafka directly, worker tests publish by hand. Nothing checked that api → scheduler → Kafka → worker actually fit together.
+- **Options:** (a) build the three Docker images and drive them with Testcontainers / Compose; (b) start the three Spring Boot apps in the test JVM against Testcontainers Postgres + Kafka.
+- **Reasoning:** (a) is closest to production, but every run rebuilds images (minutes) and failures are hard to debug. (b) runs the real application classes and config in seconds. The remaining gap (Dockerfile, compose wiring) is already covered by `scripts/smoke-test.ps1`.
+- **Decision:** (b), in a test-only `e2e` module. It covers one-shot success, a retry through the scheduler, and 50 jobs with exactly one attempt each. It asserts that the attempt's `workerId` is the worker app's, so the API cannot pass the test by running the job itself.
+- **What it forced (all three would have hit production setups too):**
+  1. Each service loads its own config file (`api.yml`, `scheduler.yml`, `worker.yml` via `spring.config.name`). Three `application.yml` files on one classpath means only one wins.
+  2. The API scans `com.jobscheduler.api` + `common` only, not all of `com.jobscheduler`. Otherwise it would also start a DuePoller, a Reaper and a Kafka listener.
+  3. The Boot repackage writes a `*-exec.jar`, so the plain jar stays usable as a dependency. The Dockerfile copies the `-exec` jar.
+- **Trade-off:** one shared Logback config, so log lines from all three apps show the same app label in this test. Not a production concern.
+- **Measured:** the whole e2e class takes about 23 s warm (containers already pulled), and about 45 s on first run.

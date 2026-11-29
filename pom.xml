@@ -23,6 +23,7 @@
         <module>api</module>
         <module>scheduler</module>
         <module>worker</module>
+        <module>e2e</module>
     </modules>
 
     <properties>
@@ -36,6 +37,21 @@
             <dependency>
                 <groupId>com.jobscheduler</groupId>
                 <artifactId>common</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.jobscheduler</groupId>
+                <artifactId>api</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.jobscheduler</groupId>
+                <artifactId>scheduler</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.jobscheduler</groupId>
+                <artifactId>worker</artifactId>
                 <version>${project.version}</version>
             </dependency>
         </dependencies>

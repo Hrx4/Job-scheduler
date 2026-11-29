@@ -29,7 +29,7 @@ import org.testcontainers.junit.jupiter.Testcontainers;
  * Simulates a dead worker by writing the rows it would leave behind: RUNNING with an expired lease
  * and an unfinished attempt. Same config as DuePollerTest, so the Spring context and containers are shared.
  */
-@SpringBootTest(properties = {"scheduler.poll-interval-ms=100", "scheduler.reaper-interval-ms=200"})
+@SpringBootTest(properties = {"spring.config.name=scheduler", "scheduler.poll-interval-ms=100", "scheduler.reaper-interval-ms=200"})
 @Testcontainers(disabledWithoutDocker = true)
 @Import(DuePollerTest.Containers.class)
 class ReaperTest {

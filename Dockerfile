@@ -10,7 +10,7 @@ COPY worker/pom.xml worker/
 RUN mvn -q -B dependency:go-offline -pl ${MODULE} -am || true
 COPY . .
 RUN mvn -q -B package -pl ${MODULE} -am -DskipTests \
- && cp ${MODULE}/target/${MODULE}-*.jar /app.jar
+ && cp ${MODULE}/target/${MODULE}-*-exec.jar /app.jar
 
 FROM eclipse-temurin:21-jre
 COPY --from=build /app.jar /app.jar
