@@ -12,6 +12,7 @@ public class ApiException extends RuntimeException {
         super(message);
         this.status = status;
         this.code = code;
+        
     }
 
     public static ApiException badRequest(String code, String message) {
