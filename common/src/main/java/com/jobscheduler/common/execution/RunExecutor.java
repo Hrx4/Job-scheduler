@@ -5,11 +5,14 @@ import com.jobscheduler.common.domain.AttemptOutcome;
 import com.jobscheduler.common.domain.Job;
 import com.jobscheduler.common.domain.JobRun;
 import com.jobscheduler.common.domain.RunStatus;
+import com.jobscheduler.common.metrics.LatencyTimers;
 import com.jobscheduler.common.repo.AttemptRepository;
 import com.jobscheduler.common.repo.JobRepository;
 import com.jobscheduler.common.repo.RunRepository;
 import com.jobscheduler.common.util.Times;
+import io.micrometer.core.instrument.MeterRegistry;
 import jakarta.annotation.PreDestroy;
+import java.time.Duration;
 import java.time.OffsetDateTime;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -43,12 +46,14 @@ public class RunExecutor {
     private final Backoff backoff;
     private final ObjectMapper mapper;
     private final TransactionTemplate tx;
+    private final MeterRegistry meters;
     private final int leaseSeconds;
     private final long heartbeatNanos;
     private final ExecutorService handlerPool = Executors.newVirtualThreadPerTaskExecutor();
 
     public RunExecutor(JobRepository jobs, RunRepository runs, AttemptRepository attempts,
                        HandlerRegistry handlers, Backoff backoff, ObjectMapper mapper, TransactionTemplate tx,
+                       MeterRegistry meters,
                        @Value("${jobs.lease-seconds:30}") int leaseSeconds,
                        @Value("${jobs.heartbeat-interval-ms:10000}") long heartbeatIntervalMs) {
         this.jobs = jobs;
@@ -58,8 +63,18 @@ public class RunExecutor {
         this.backoff = backoff;
         this.mapper = mapper;
         this.tx = tx;
+        this.meters = meters;
         this.leaseSeconds = leaseSeconds;
         this.heartbeatNanos = TimeUnit.MILLISECONDS.toNanos(heartbeatIntervalMs);
+        // Create every series at 0 now. A series born at its first event loses that event in rate()/increase():
+        // Prometheus first sees it already at N and treats N as the start value (measured: a 101-job burst showed as ~1).
+        for (String type : handlers.types()) {
+            LatencyTimers.slow(meters, "job_start_delay", "type", type);
+            meters.counter("job_results_discarded_total", "type", type);
+            for (AttemptOutcome outcome : AttemptOutcome.values()) {
+                LatencyTimers.slow(meters, "job_run_duration", "type", type, "outcome", outcome.name());
+            }
+        }
     }
 
     public void execute(JobRun run, String workerId) {
@@ -67,12 +82,26 @@ public class RunExecutor {
         try {
             Job job = jobs.findById(run.jobId())
                     .orElseThrow(() -> new IllegalStateException("Job not found: " + run.jobId()));
+            recordStartDelay(job, run);
             long attemptId = attempts.start(run.id(), run.attemptCount(), workerId);
+            long started = System.nanoTime();
             Result result = invoke(job, run, workerId);
+            LatencyTimers.slow(meters, "job_run_duration", "type", job.type(), "outcome", result.outcome().name())
+                    .record(Duration.ofNanos(System.nanoTime() - started));
             tx.executeWithoutResult(s -> complete(job, run, workerId, attemptId, result));
         } finally {
             MDC.remove("runId");
         }
+    }
+
+    /**
+     * How late this attempt started vs when it was meant to: now - next_attempt_at. For a first try that is the
+     * due time, for a retry the backoff time, for a reaped run it includes the lost lease. The main SLO metric.
+     */
+    private void recordStartDelay(Job job, JobRun run) {
+        Duration delay = Duration.between(run.nextAttemptAt(), Times.now());
+        LatencyTimers.slow(meters, "job_start_delay", "type", job.type())
+                .record(delay.isNegative() ? Duration.ZERO : delay); // clock skew between hosts
     }
 
     /**
@@ -146,6 +175,7 @@ public class RunExecutor {
 
         boolean owned = runs.complete(run.id(), workerId, run.attemptCount(), next, nextAttemptAt);
         if (!owned) {
+            meters.counter("job_results_discarded_total", "type", job.type()).increment();
             log.warn("Attempt {} lost its lease or the run was cancelled; result {} discarded",
                     run.attemptCount(), result.outcome());
         } else if (next == RunStatus.PENDING) {

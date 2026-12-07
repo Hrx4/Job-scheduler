@@ -100,6 +100,18 @@ class ReaperTest {
         });
     }
 
+    @Test
+    void backlogGaugeCountsDeadRuns() {
+        long before = runs.backlog().dead();
+        JobRun run = insertRun(3);
+        jdbc.update("UPDATE job_run SET status = 'DEAD' WHERE id = ?", run.id());
+
+        assertThat(runs.backlog().dead()).isEqualTo(before + 1);
+        // The gauge is refreshed on a timer (5 s default), not per scrape.
+        await().atMost(Duration.ofSeconds(10)).until(() ->
+                meters.find("runs_backlog").tag("state", "dead").gauge().value() >= before + 1);
+    }
+
     // ---- helpers ----
 
     /** The rows a crashed worker leaves: RUNNING, expired lease, attempt started but never finished. */

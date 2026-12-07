@@ -1,0 +1,145 @@
+{
+  "uid": "job-scheduler",
+  "title": "Job Scheduler",
+  "description": "Rows answer, in order: is it healthy, how much is flowing, is it saturated, which step is slow. Panel descriptions name the ADR each one informs.",
+  "tags": ["job-scheduler"],
+  "timezone": "browser",
+  "refresh": "5s",
+  "time": { "from": "now-15m", "to": "now" },
+  "schemaVersion": 39,
+  "editable": true,
+  "panels": [
+    { "type": "row", "title": "Health", "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 }, "collapsed": false, "panels": [] },
+    {
+      "type": "stat", "title": "Started within 2 s (SLO)",
+      "description": "Share of attempts that started at most 2 s after their scheduled time, last 5 min. Exact, because 2 s is a bucket edge; a p99 from histogram_quantile is interpolated inside a bucket and read 4.0 s when the true p99 was 2.0 s (DECISIONS.md ADR-020).",
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [ { "refId": "A", "expr": "sum(rate(job_start_delay_seconds_bucket{le=\"2.0\"}[5m])) / sum(rate(job_start_delay_seconds_count[5m]))" } ],
+      "fieldConfig": { "defaults": { "unit": "percentunit", "decimals": 1, "min": 0, "max": 1,
+        "thresholds": { "mode": "absolute", "steps": [ { "color": "red", "value": null }, { "color": "orange", "value": 0.95 }, { "color": "green", "value": 0.99 } ] } }, "overrides": [] },
+      "options": { "colorMode": "background", "graphMode": "area", "reduceOptions": { "calcs": ["lastNotNull"] } }
+    },
+    {
+      "type": "stat", "title": "Oldest due run",
+      "description": "Age of the oldest run that is due but not yet queued. Near 0 = keeping up; climbing = scheduler is falling behind. Alert on this.",
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [ { "refId": "A", "expr": "max(runs_oldest_due_seconds)" } ],
+      "fieldConfig": { "defaults": { "unit": "s", "decimals": 1,
+        "thresholds": { "mode": "absolute", "steps": [ { "color": "green", "value": null }, { "color": "orange", "value": 5 }, { "color": "red", "value": 30 } ] } }, "overrides": [] },
+      "options": { "colorMode": "background", "graphMode": "area", "reduceOptions": { "calcs": ["lastNotNull"] } }
+    },
+    {
+      "type": "stat", "title": "Attempt success rate",
+      "description": "Share of finished attempts that SUCCEEDED, last minute. Failed attempts may still be retried.",
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [ { "refId": "A", "expr": "sum(rate(job_run_duration_seconds_count{outcome=\"SUCCEEDED\"}[1m])) / sum(rate(job_run_duration_seconds_count[1m]))" } ],
+      "fieldConfig": { "defaults": { "unit": "percentunit", "decimals": 1, "min": 0, "max": 1,
+        "thresholds": { "mode": "absolute", "steps": [ { "color": "red", "value": null }, { "color": "orange", "value": 0.9 }, { "color": "green", "value": 0.99 } ] } }, "overrides": [] },
+      "options": { "colorMode": "background", "graphMode": "none", "reduceOptions": { "calcs": ["lastNotNull"] } }
+    },
+    {
+      "type": "stat", "title": "Dead runs",
+      "description": "Runs in DEAD (out of retries or non-retryable). Needs a human: GET /api/v1/dead-letter, then requeue.",
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [ { "refId": "A", "expr": "max(runs_backlog{state=\"dead\"})" } ],
+      "fieldConfig": { "defaults": { "unit": "short",
+        "thresholds": { "mode": "absolute", "steps": [ { "color": "green", "value": null }, { "color": "orange", "value": 1 } ] } }, "overrides": [] },
+      "options": { "colorMode": "background", "graphMode": "area", "reduceOptions": { "calcs": ["lastNotNull"] } }
+    },
+
+    { "type": "row", "title": "Flow", "gridPos": { "h": 1, "w": 24, "x": 0, "y": 5 }, "collapsed": false, "panels": [] },
+    {
+      "type": "timeseries", "title": "Throughput (per second)",
+      "description": "Submitted (api) -> queued (scheduler) -> finished attempts by outcome (worker). In steady state the three lines match.",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 6 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "refId": "A", "expr": "sum(rate(jobs_submitted_total[1m]))", "legendFormat": "submitted" },
+        { "refId": "B", "expr": "sum(rate(runs_queued_total[1m]))", "legendFormat": "queued" },
+        { "refId": "C", "expr": "sum by (outcome) (rate(job_run_duration_seconds_count[1m]))", "legendFormat": "finished {{outcome}}" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "reqps", "custom": { "fillOpacity": 10 } }, "overrides": [] }
+    },
+    {
+      "type": "timeseries", "title": "Start delay p50 / p95 / p99",
+      "description": "Scheduling latency over time. Spikes after a deploy or crash = Kafka rebalance or reaper recovery (ADR-009). Steady climb under load = not enough workers or partitions (ADR-011), or poll interval too long (ADR-008).",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 6 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "refId": "A", "expr": "histogram_quantile(0.50, sum by (le) (rate(job_start_delay_seconds_bucket[1m])))", "legendFormat": "p50" },
+        { "refId": "B", "expr": "histogram_quantile(0.95, sum by (le) (rate(job_start_delay_seconds_bucket[1m])))", "legendFormat": "p95" },
+        { "refId": "C", "expr": "histogram_quantile(0.99, sum by (le) (rate(job_start_delay_seconds_bucket[1m])))", "legendFormat": "p99" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "s", "custom": { "fillOpacity": 0 } }, "overrides": [] }
+    },
+
+    { "type": "row", "title": "Backlog and saturation", "gridPos": { "h": 1, "w": 24, "x": 0, "y": 14 }, "collapsed": false, "panels": [] },
+    {
+      "type": "timeseries", "title": "Runs by state",
+      "description": "From Postgres every 5 s. due = waiting for the poller; queued = in Kafka, not yet claimed; running = on a worker. Growing queued = workers are the bottleneck; growing due = scheduler is.",
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 15 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [ { "refId": "A", "expr": "max by (state) (runs_backlog{state!=\"dead\"})", "legendFormat": "{{state}}" } ],
+      "fieldConfig": { "defaults": { "unit": "short", "custom": { "fillOpacity": 10 } }, "overrides": [] }
+    },
+    {
+      "type": "timeseries", "title": "Worker handler slots",
+      "description": "Busy vs total handler threads across workers. Busy = total means new messages are nacked and wait (ADR-017). Add workers or threads (ADR-011).",
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 15 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "refId": "A", "expr": "sum(worker_handler_slots_busy)", "legendFormat": "busy" },
+        { "refId": "B", "expr": "sum(worker_handler_slots)", "legendFormat": "total" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "short", "min": 0, "custom": { "fillOpacity": 10 } }, "overrides": [] }
+    },
+    {
+      "type": "timeseries", "title": "Claims per second",
+      "description": "claimed = run started; skipped = duplicate delivery, cancelled or already taken. Skips are normal at-least-once noise; a high share means redelivery storms.",
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 15 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [ { "refId": "A", "expr": "sum by (result) (rate(worker_claim_seconds_count[1m]))", "legendFormat": "{{result}}" } ],
+      "fieldConfig": { "defaults": { "unit": "reqps", "custom": { "fillOpacity": 10 } }, "overrides": [] }
+    },
+
+    { "type": "row", "title": "Step latency and recovery", "gridPos": { "h": 1, "w": 24, "x": 0, "y": 23 }, "collapsed": false, "panels": [] },
+    {
+      "type": "timeseries", "title": "Job run time p95 by type",
+      "description": "Handler time per job type. Basis for the default timeout (ADR-012).",
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 24 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [ { "refId": "A", "expr": "histogram_quantile(0.95, sum by (le, type) (rate(job_run_duration_seconds_bucket[1m])))", "legendFormat": "{{type}}" } ],
+      "fieldConfig": { "defaults": { "unit": "s", "custom": { "fillOpacity": 0 } }, "overrides": [] }
+    },
+    {
+      "type": "timeseries", "title": "Scheduler poll and claim cost",
+      "description": "p99 of one scheduler poll (queue + publish + acks) and of one worker claim (a single UPDATE). Poll time vs batch size tunes ADR-008; claim time compares with the ADR-007 benchmark.",
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 24 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "refId": "A", "expr": "histogram_quantile(0.99, sum by (le) (rate(scheduler_poll_seconds_bucket[1m])))", "legendFormat": "poll p99" },
+        { "refId": "B", "expr": "histogram_quantile(0.99, sum by (le) (rate(worker_claim_seconds_bucket[1m])))", "legendFormat": "claim p99" },
+        { "refId": "C", "expr": "sum(rate(scheduler_batch_size_sum[1m])) / sum(rate(scheduler_batch_size_count[1m]))", "legendFormat": "avg batch size (right axis)" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "s", "custom": { "fillOpacity": 0 } },
+        "overrides": [ { "matcher": { "id": "byName", "options": "avg batch size (right axis)" },
+          "properties": [ { "id": "unit", "value": "short" }, { "id": "custom.axisPlacement", "value": "right" } ] } ] }
+    },
+    {
+      "type": "timeseries", "title": "Recovery and safety nets",
+      "description": "Reaper recoveries (crashed worker or lost publish), Kafka publish failures, and results discarded by fencing (a worker that lost its lease). Any of these non-zero = something failed and was handled; worth a look.",
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 24 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "refId": "A", "expr": "sum by (from, to) (increase(reaper_recovered_total[5m]))", "legendFormat": "reaped {{from}} -> {{to}}" },
+        { "refId": "B", "expr": "sum(increase(runs_publish_failures_total[5m]))", "legendFormat": "publish failures" },
+        { "refId": "C", "expr": "sum(increase(job_results_discarded_total[5m]))", "legendFormat": "fenced results" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "short", "min": 0, "custom": { "fillOpacity": 10, "drawStyle": "bars" } }, "overrides": [] }
+    }
+  ]
+}

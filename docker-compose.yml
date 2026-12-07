@@ -43,7 +43,7 @@ services:
 
   prometheus:
     image: prom/prometheus:v2.55.1
-    ports: ["9090:9090"]
+    ports: ["9091:9090"]   # host 9091: 9090 is often taken by other local Prometheus setups
     volumes: [./ops/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro]
     extra_hosts: ["host.docker.internal:host-gateway"]
 
@@ -54,7 +54,9 @@ services:
       GF_SECURITY_ADMIN_PASSWORD: admin
       GF_AUTH_ANONYMOUS_ENABLED: "true"
       GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
-    volumes: [./ops/grafana/provisioning:/etc/grafana/provisioning:ro]
+    volumes:
+      - ./ops/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./ops/grafana/dashboards:/var/lib/grafana/dashboards:ro
     depends_on: [prometheus]
 
   # ---- application services (profile "apps") ----

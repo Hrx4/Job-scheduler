@@ -61,8 +61,8 @@ That is the weeks 1–2 mode, and the API tests use it.
 
 | UI         | URL                     |
 |------------|-------------------------|
-| Prometheus | http://localhost:9090 (scrapes services run from Maven on the host) |
-| Grafana    | http://localhost:3000 (admin / admin) |
+| Prometheus | http://localhost:9091 (host port 9091 avoids clashes; scrapes the compose services) |
+| Grafana    | http://localhost:3000 (admin / admin), dashboard "Job Scheduler" is provisioned from `ops/grafana/dashboards/` |
 
 Each service reads its own config file: `api.yml`, `scheduler.yml`, `worker.yml` (not `application.yml`), so
 all three can share one classpath in the e2e test. Runnable jars are `*-exec.jar`.
@@ -71,6 +71,28 @@ Tests: `mvn install` runs everything (unit, per-service Testcontainers tests, th
 otherwise the container tests are skipped, not failed.
 
 Design decisions and measured results: [DECISIONS.md](DECISIONS.md).
+
+## Metrics
+
+All on `/actuator/prometheus`; Grafana dashboard **Job Scheduler** shows them. Design and measurements: ADR-020.
+
+| Metric | From | Meaning |
+|---|---|---|
+| `job_start_delay_seconds` {type} | worker | claim time − scheduled time. The main SLO; headline = share ≤ 2 s |
+| `job_run_duration_seconds` {type, outcome} | worker | handler time; `_count` = attempts by outcome |
+| `worker_claim_seconds` {result} | worker | one claim UPDATE; `skipped` = duplicate or cancelled delivery |
+| `worker_handler_slots_busy` / `worker_handler_slots` | worker | saturation; busy = total means messages are nacked |
+| `job_results_discarded_total` | worker | results dropped by fencing (lease lost) |
+| `scheduler_poll_seconds`, `scheduler_batch_size` | scheduler | cost of one poll and how many runs it moved |
+| `runs_backlog` {state}, `runs_oldest_due_seconds` | scheduler | open work from Postgres; oldest due age is the alert signal |
+| `jobs_submitted_total`, `runs_queued_total`, `reaper_recovered_total` | api / scheduler | flow and recovery counters |
+
+For benchmark numbers use exact values from Postgres, not `histogram_quantile` (it interpolates inside a bucket):
+
+```sql
+SELECT percentile_cont(0.99) WITHIN GROUP (ORDER BY extract(epoch FROM a.started_at - r.next_attempt_at))
+FROM job_attempt a JOIN job_run r ON r.id = a.run_id WHERE a.started_at > now() - interval '1 minute';
+```
 
 ## API
 
@@ -117,4 +139,4 @@ Cron uses Spring's 6-field format: `second minute hour day-of-month month day-of
 | 3–4 ✅ | Scheduler poller (SKIP LOCKED), Kafka, many workers, retries, DEAD state   | Survive failures, scale out     |
 | 5–6 ✅ | Claim + fencing, heartbeats, reaper, timeouts; Redis lock variant          | No double run, crash recovery   |
 | 7 ✅  | Cron, misfire policy, pause/resume, idempotency keys; Testcontainers tests | Recurring jobs, safe retries    |
-| 8     | Metrics, Grafana dashboard, k6 load test, chaos test                       | Measured numbers                |
+| 8     | Metrics ✅, Grafana dashboard ✅, chaos test ✅; k6 load test next           | Measured numbers                |

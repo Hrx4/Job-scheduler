@@ -2,8 +2,10 @@ package com.jobscheduler.worker;
 
 import com.jobscheduler.common.domain.JobRun;
 import com.jobscheduler.common.execution.RunExecutor;
+import com.jobscheduler.common.metrics.LatencyTimers;
 import com.jobscheduler.common.messaging.Topics;
 import com.jobscheduler.common.repo.RunRepository;
+import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
 import jakarta.annotation.PreDestroy;
 import java.time.Duration;
@@ -54,6 +56,11 @@ public class RunListener {
         this.meters = meters;
         this.leaseSeconds = leaseSeconds;
         this.slots = new Semaphore(handlerThreads);
+        // Saturation: busy == capacity means new messages are being nacked (ADR-017, ADR-011).
+        Gauge.builder("worker_handler_slots", () -> handlerThreads).register(meters); // gauge(name, int) is weak-ref
+        meters.gauge("worker_handler_slots_busy", slots, s -> handlerThreads - s.availablePermits());
+        LatencyTimers.fast(meters, "worker_claim", "result", "claimed"); // series at 0 from startup, see RunExecutor
+        LatencyTimers.fast(meters, "worker_claim", "result", "skipped");
         this.pool = Executors.newFixedThreadPool(handlerThreads);
         log.info("Worker {} ready with {} handler threads", identity.id(), handlerThreads);
     }
@@ -71,14 +78,15 @@ public class RunListener {
                 ack.acknowledge(); // poison message: drop it, it can never be claimed
                 return;
             }
+            long claimStart = System.nanoTime();
             Optional<JobRun> claimed = runs.claimQueued(runId, identity.id(), leaseSeconds);
+            LatencyTimers.fast(meters, "worker_claim", "result", claimed.isPresent() ? "claimed" : "skipped")
+                    .record(Duration.ofNanos(System.nanoTime() - claimStart));
             ack.acknowledge();
             if (claimed.isEmpty()) {
-                meters.counter("worker_claims_total", "result", "skipped").increment();
                 log.debug("Run {} not QUEUED (duplicate, cancelled or taken); skipped", runId);
                 return;
             }
-            meters.counter("worker_claims_total", "result", "claimed").increment();
             JobRun run = claimed.get();
             pool.execute(() -> {
                 try {

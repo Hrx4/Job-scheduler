@@ -27,6 +27,7 @@ One entry per decision, written when it is made. Each answers: problem, options,
 | 017 | Worker: claim on the consumer thread, run on a handler pool, nack when full | Accepted |
 | 018 | Heartbeat doubles as the cancel checkpoint; lost ownership interrupts the handler | Accepted |
 | 019 | End-to-end test runs all three Spring apps in one JVM, not Docker images | Accepted |
+| 020 | Metrics: fixed-bucket histograms, series pre-registered at 0, SLO as an exact bucket share | Accepted (measured) |
 
 ---
 
@@ -216,3 +217,29 @@ One entry per decision, written when it is made. Each answers: problem, options,
   3. The Boot repackage writes a `*-exec.jar`, so the plain jar stays usable as a dependency. The Dockerfile copies the `-exec` jar.
 - **Trade-off:** one shared Logback config, so log lines from all three apps show the same app label in this test. Not a production concern.
 - **Measured:** the whole e2e class takes about 23 s warm (containers already pulled), and about 45 s on first run.
+
+### ADR-020: Metrics design
+- **Context:** the open ADRs (008, 009, 011, 012) need latency numbers, but until now the services only had counters.
+- **Decision:**
+  - **Start delay** = claim time minus `next_attempt_at`, recorded in `RunExecutor`. For a first try that is lateness against the due time, for a retry against the planned backoff time, and for a reaped run it includes the lost lease. This is the main SLO metric. Others: run time by type and outcome, claim time, poll time and batch size, backlog by state from Postgres every 5 s, and the age of the oldest due run.
+  - **Histograms use fixed buckets** (`LatencyTimers`, 11–13 edges) instead of Micrometer's ~70 default ones. That keeps the series count small, and 1 s / 2 s / 5 s sit exactly on the SLO questions.
+  - **Every known series is registered at 0 on startup**: each job type × outcome, claimed/skipped, and the reaper's from/to pairs.
+  - **The dashboard headline is "started within 2 s"** (an exact bucket share), not a p99.
+  - The dashboard is provisioned from `ops/grafana/dashboards/job-scheduler.json`, so it lives in git.
+- **Found while verifying (2026-12-07, laptop, Docker Compose, 2 workers × 8 slots, smoke test = 101 jobs + 1 retry):**
+  1. **Lazily created series lose their first burst.** Before pre-registering, Prometheus showed about 1 attempt in 5 min, while the raw counter said 101 SUCCEEDED + 1 FAILED. The series was born at its first event and first scraped already at 48. `increase()` treats the first sample as the baseline. After pre-registering at 0, `increase()` read 102.9 (101 + 1, plus Prometheus's window extrapolation).
+  2. **The histogram is exact; quantiles read from it are not.** Diffing the cumulative buckets across one run matched Postgres row by row: ≤0.5 s 41/41, ≤1 s 75/75, ≤2 s 99/99, total 102/102. But `histogram_quantile` interpolates inside a bucket:
+     - warm run: estimated p99 **4.0 s**, true p99 **2.0 s** (2–5 s bucket);
+     - cold run: estimated p99 **29.6 s**, true p99 **12.0 s** (10–30 s bucket).
+     A share at a bucket edge is exact, which is why the headline uses "≤ 2 s".
+  3. **A 1-minute window right after a cold burst still contains that burst.** It showed a warm-run p99 of 9 s. That is right for a live dashboard but wrong for a benchmark. Benchmarks take exact numbers from Postgres (`job_attempt.started_at - job_run.next_attempt_at`) or from a bucket diff across the run.
+- **Measured start delay, exact from Postgres, 102 attempts per run:**
+
+  | Run | p50 | p95 | p99 | max | ≤ 2 s |
+  |---|---|---|---|---|---|
+  | Cold, 25 s after `up --build` | 10.18 s | 11.64 s | 12.01 s | 12.76 s | 2.0 % |
+  | Warm #1 | 0.63 s | 1.94 s | 2.27 s | 2.38 s | 97.1 % |
+  | Warm #2 | 0.66 s | 1.67 s | 2.02 s | 2.05 s | 97.1 % |
+
+  Same run, from the metrics: warm claim p50 3 ms / p99 25 ms; scheduler poll p50 2 ms / p99 73 ms; max batch 38; peak busy slots 2 of 16. Workers were nowhere near saturated, so the warm tail of about 2 s is the 500 ms poll interval plus Kafka delivery, not capacity. That is input for ADR-008. The cold 10 s is the consumer-group join after a restart (ADR-009, ADR-017).
+- **Trade-off:** pre-registration only covers known label values; a new job type gets its series at first use. Bucket edges are a guess about which questions matter; adding an edge is cheap if a new SLO needs one.

@@ -42,13 +42,16 @@ class EndToEndTest {
     static final List<ConfigurableApplicationContext> apps = new ArrayList<>();
     static RestClient http;
     static String workerId;
+    static RestClient workerMetrics;
+    static RestClient schedulerMetrics;
 
     @BeforeAll
     static void startServices() {
         // Order matters: api runs Flyway, scheduler creates the topic, worker consumes it.
         ConfigurableApplicationContext api = start(ApiApplication.class, ApiApplication.CONFIG);
-        start(SchedulerApplication.class, SchedulerApplication.CONFIG,
-                "--scheduler.poll-interval-ms=100", "--scheduler.reaper-interval-ms=500");
+        ConfigurableApplicationContext scheduler = start(SchedulerApplication.class, SchedulerApplication.CONFIG,
+                "--scheduler.poll-interval-ms=100", "--scheduler.reaper-interval-ms=500",
+                "--scheduler.backlog-interval-ms=200");
         ConfigurableApplicationContext worker = start(WorkerApplication.class, WorkerApplication.CONFIG,
                 "--jobs.retry.base-ms=200", "--jobs.retry.cap-ms=500"); // retries in ms, not 10 s
 
@@ -58,6 +61,8 @@ class EndToEndTest {
                 .baseUrl("http://localhost:" + port + "/api/v1")
                 .defaultHeader("X-API-Key", "dev-key")
                 .build();
+        workerMetrics = metricsClient(worker);
+        schedulerMetrics = metricsClient(scheduler);
     }
 
     @AfterAll
@@ -109,7 +114,35 @@ class EndToEndTest {
         }
     }
 
+    /** The names Grafana queries must exist on the real /actuator/prometheus endpoints, buckets included. */
+    @Test
+    void metricsAreExposedForPrometheus() {
+        String jobId = submit("""
+                {"type": "SEND_EMAIL", "payload": {"to": "m@example.com"}}""");
+        await().atMost(Duration.ofSeconds(30)).until(() -> latestStatus(jobId).equals("SUCCEEDED"));
+
+        String worker = workerMetrics.get().uri("/actuator/prometheus").retrieve().body(String.class);
+        assertThat(worker)
+                .contains("job_start_delay_seconds_bucket{")
+                .contains("job_run_duration_seconds_count{")
+                .contains("outcome=\"SUCCEEDED\"")
+                .contains("worker_claim_seconds_bucket{")
+                .contains("worker_handler_slots_busy")
+                .contains("worker_handler_slots ");
+
+        await().atMost(Duration.ofSeconds(5)).untilAsserted(() ->
+                assertThat(schedulerMetrics.get().uri("/actuator/prometheus").retrieve().body(String.class))
+                        .contains("scheduler_poll_seconds_bucket{")
+                        .contains("scheduler_batch_size_count")
+                        .contains("runs_backlog{")
+                        .contains("runs_oldest_due_seconds"));
+    }
+
     // ---- helpers ----
+    private static RestClient metricsClient(ConfigurableApplicationContext app) {
+        return RestClient.create("http://localhost:" + app.getEnvironment().getProperty("local.server.port"));
+    }
+
 
     private static ConfigurableApplicationContext start(Class<?> app, String configName, String... extra) {
         List<String> args = new ArrayList<>(List.of(

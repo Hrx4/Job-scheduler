@@ -68,6 +68,7 @@ public class JobService {
         this.planner = planner;
         this.mapper = mapper;
         this.meters = meters;
+        handlers.types().forEach(type -> meters.counter("jobs_submitted_total", "type", type)); // at 0 from startup
     }
 
     public record SubmitResult(JobResponse job, boolean created) {

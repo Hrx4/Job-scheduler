@@ -1,11 +1,13 @@
 package com.jobscheduler.scheduler;
 
 import com.jobscheduler.common.domain.JobRun;
+import com.jobscheduler.common.metrics.LatencyTimers;
 import com.jobscheduler.common.messaging.Topics;
 import com.jobscheduler.common.repo.JobRepository;
 import com.jobscheduler.common.repo.RunRepository;
 import com.jobscheduler.common.schedule.NextRunPlanner;
 import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.DistributionSummary;
 import io.micrometer.core.instrument.MeterRegistry;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
@@ -45,6 +47,8 @@ public class DuePoller {
     private final int queuedLeaseSeconds;
     private final Counter queuedTotal;
     private final Counter publishFailures;
+    private final io.micrometer.core.instrument.Timer pollTimer;
+    private final DistributionSummary batchSizes;
 
     public DuePoller(RunRepository runs, JobRepository jobs, NextRunPlanner planner, TransactionTemplate tx,
                      KafkaTemplate<String, String> kafka, MeterRegistry meters,
@@ -59,16 +63,22 @@ public class DuePoller {
         this.queuedLeaseSeconds = queuedLeaseSeconds;
         this.queuedTotal = meters.counter("runs_queued_total");
         this.publishFailures = meters.counter("runs_publish_failures_total");
+        // ADR-008: cost of one poll (queue in Postgres + publish + wait for acks) vs how many runs it moved.
+        this.pollTimer = LatencyTimers.fast(meters, "scheduler_poll");
+        this.batchSizes = DistributionSummary.builder("scheduler_batch_size").register(meters);
     }
 
     @Scheduled(fixedDelayString = "${scheduler.poll-interval-ms:500}")
     public void poll() {
+        long start = System.nanoTime();
         List<JobRun> queued = tx.execute(s -> queueBatch());
-        if (queued == null || queued.isEmpty()) {
-            return;
+        int size = queued == null ? 0 : queued.size();
+        if (size > 0) {
+            queuedTotal.increment(size);
+            publish(queued);
         }
-        queuedTotal.increment(queued.size());
-        publish(queued);
+        pollTimer.record(System.nanoTime() - start, TimeUnit.NANOSECONDS);
+        batchSizes.record(size);
     }
 
     private List<JobRun> queueBatch() {

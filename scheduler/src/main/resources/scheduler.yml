@@ -23,6 +23,7 @@ scheduler:
   queued-lease-seconds: 60
   reaper-interval-ms: 5000
   reaper-batch-size: 500
+  backlog-interval-ms: 5000   # how often runs_backlog / runs_oldest_due_seconds are re-read from Postgres
 
 management:
   endpoints:

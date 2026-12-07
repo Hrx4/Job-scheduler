@@ -90,6 +90,26 @@ public class RunRepository {
                 """, Map.of("jobId", jobId));
     }
 
+    /** Open work right now. {@code due} = what the poller would pick up; {@code oldestDueSeconds} = how far behind it is. */
+    public record Backlog(long due, long queued, long running, long dead, double oldestDueSeconds) {
+    }
+
+    public Backlog backlog() {
+        return jdbc.getJdbcTemplate().queryForObject("""
+                SELECT count(*) FILTER (WHERE r.status = 'PENDING' AND r.next_attempt_at <= now()
+                                        AND j.status = 'ACTIVE')                                  AS due,
+                       count(*) FILTER (WHERE r.status = 'QUEUED')                                AS queued,
+                       count(*) FILTER (WHERE r.status = 'RUNNING')                               AS running,
+                       count(*) FILTER (WHERE r.status = 'DEAD')                                  AS dead,
+                       coalesce(extract(epoch FROM now() - min(r.next_attempt_at) FILTER (
+                           WHERE r.status = 'PENDING' AND r.next_attempt_at <= now() AND j.status = 'ACTIVE')), 0)
+                                                                                                  AS oldest
+                FROM job_run r JOIN job j ON j.id = r.job_id
+                WHERE r.status IN ('PENDING', 'QUEUED', 'RUNNING', 'DEAD')
+                """, (rs, i) -> new Backlog(rs.getLong("due"), rs.getLong("queued"), rs.getLong("running"),
+                rs.getLong("dead"), rs.getDouble("oldest")));
+    }
+
     /**
      * Scheduler step: moves due runs PENDING -> QUEUED so they can be published to Kafka.
      * The lease on QUEUED covers the dual-write gap: if the publish never happens, the reaper

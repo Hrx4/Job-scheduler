@@ -39,6 +39,10 @@ public class Reaper {
         this.tx = tx;
         this.meters = meters;
         this.batchSize = batchSize;
+        // Series at 0 from startup so the first recovery shows up in increase(); see RunExecutor.
+        for (String[] fromTo : new String[][] {{"QUEUED", "PENDING"}, {"QUEUED", "DEAD"}, {"RUNNING", "PENDING"}, {"RUNNING", "DEAD"}}) {
+            meters.counter("reaper_recovered_total", "from", fromTo[0], "to", fromTo[1]);
+        }
     }
 
     @Scheduled(fixedDelayString = "${scheduler.reaper-interval-ms:5000}")
