@@ -96,7 +96,7 @@ public class DuePoller {
         CompletableFuture<?>[] sends = queued.stream()
                 .map(run -> {
                     String runId = run.id().toString();
-                    return kafka.send(Topics.JOBS, runId, runId).whenComplete((result, error) -> {
+                    return kafka.send(Topics.forPriority(run.priority()), runId, runId).whenComplete((result, error) -> {
                         if (error != null) {
                             publishFailures.increment();
                             log.warn("Publish of run {} failed; reaper will re-queue it after the lease", runId, error);

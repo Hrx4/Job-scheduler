@@ -86,6 +86,19 @@ class EndToEndTest {
         assertThat(attempt.get("workerId").asText()).isEqualTo(workerId); // the worker app ran it, not the API
     }
 
+    /** Each priority has its own topic and listener (ADR-010); HIGH and LOW must both get through. */
+    @Test
+    void highAndLowPriorityJobsRunThroughTheirOwnTopics() {
+        String high = submit("""
+                {"type": "SEND_EMAIL", "priority": "HIGH", "payload": {"to": "h@example.com"}}""");
+        String low = submit("""
+                {"type": "SEND_EMAIL", "priority": "LOW", "payload": {"to": "l@example.com"}}""");
+
+        await().atMost(Duration.ofSeconds(30)).until(() ->
+                latestStatus(high).equals("SUCCEEDED") && latestStatus(low).equals("SUCCEEDED"));
+        assertThat(runs(high).get(0).get("attempts").get(0).get("workerId").asText()).isEqualTo(workerId);
+    }
+
     @Test
     void failedAttemptIsRetriedThroughTheScheduler() {
         // Attempt 1 fails -> worker sets PENDING + backoff -> scheduler re-queues -> Kafka -> worker again.

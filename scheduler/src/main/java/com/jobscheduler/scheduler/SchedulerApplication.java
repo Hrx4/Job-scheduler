@@ -6,6 +6,7 @@ import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.context.annotation.Bean;
 import org.springframework.kafka.config.TopicBuilder;
+import org.springframework.kafka.core.KafkaAdmin;
 import org.springframework.scheduling.annotation.EnableScheduling;
 
 /** Scans only the parts of common it needs: repositories and cron planning, not handlers. */
@@ -23,12 +24,11 @@ public class SchedulerApplication {
         new SpringApplicationBuilder(SchedulerApplication.class).properties(CONFIG).run(args);
     }
 
-    /** Created on startup if missing. Partition count caps worker parallelism. */
+    /** One topic per priority (ADR-010), created on startup if missing. Partition count caps worker parallelism. */
     @Bean
-    NewTopic jobsTopic() {
-        return TopicBuilder.name(Topics.JOBS)
-                .partitions(Topics.JOBS_PARTITIONS)
-                .replicas(1)
-                .build();
+    KafkaAdmin.NewTopics jobTopics() {
+        return new KafkaAdmin.NewTopics(Topics.ALL.stream()
+                .map(name -> TopicBuilder.name(name).partitions(Topics.PARTITIONS).replicas(1).build())
+                .toArray(NewTopic[]::new));
     }
 }

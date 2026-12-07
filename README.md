@@ -22,9 +22,10 @@ client ──POST──▶ api ──insert job + run (PENDING)──▶ Postgre
                                                         │
 scheduler (every 500 ms, SKIP LOCKED) ◀─────────────────┘
    PENDING → QUEUED (60 s lease), plan next cron run
-   └──publish runId──▶ Kafka "jobs" (12 partitions)
+   └──publish runId──▶ Kafka "jobs.high" / "jobs.normal" / "jobs.low" (by priority, 12 partitions each)
                           │
 worker (consumer group) ◀─┘
+   one listener per topic; 2 of 8 slots reserved for HIGH (ADR-010)
    claim QUEUED → RUNNING (30 s lease, attempt + 1) → commit offset
    run handler → SUCCEEDED | PENDING + backoff (scheduler retries) | DEAD
 ```

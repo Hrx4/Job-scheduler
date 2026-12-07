@@ -27,6 +27,7 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.kafka.config.TopicBuilder;
+import org.springframework.kafka.core.KafkaAdmin;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -52,10 +53,12 @@ class RunListenerTest {
             return new KafkaContainer("apache/kafka:3.8.0");
         }
 
-        /** In production the scheduler creates the topic. */
+        /** In production the scheduler creates the topics. */
         @Bean
-        NewTopic jobsTopic() {
-            return TopicBuilder.name(Topics.JOBS).partitions(Topics.JOBS_PARTITIONS).replicas(1).build();
+        KafkaAdmin.NewTopics jobTopics() {
+            return new KafkaAdmin.NewTopics(Topics.ALL.stream()
+                    .map(t -> TopicBuilder.name(t).partitions(Topics.PARTITIONS).replicas(1).build())
+                    .toArray(NewTopic[]::new));
         }
     }
 
@@ -132,7 +135,7 @@ class RunListenerTest {
     }
 
     private void publish(JobRun run) {
-        kafka.send(Topics.JOBS, run.id().toString(), run.id().toString());
+        kafka.send(Topics.forPriority(run.priority()), run.id().toString(), run.id().toString());
     }
 
     private RunStatus status(JobRun run) {

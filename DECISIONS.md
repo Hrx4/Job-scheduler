@@ -17,7 +17,7 @@ One entry per decision, written when it is made. Each answers: problem, options,
 | 007 | Postgres lease vs Redis lock | Accepted (measured): keep Postgres |
 | 008 | Polling interval and batch size | Data in: defaults meet 500/s; ceiling ~566/s from the fixed sleep |
 | 009 | Lease length and heartbeat interval | In progress: first data in, lease length still open |
-| 010 | One topic vs a topic per priority | Measured: one topic fails when workers are the bottleneck; split proposed |
+| 010 | One topic vs a topic per priority | Accepted (measured): topic per priority + 2 slots reserved for HIGH |
 | 011 | Kafka partitions vs worker count | Open: needs experiment |
 | 012 | Default job timeout | Open: needs experiment |
 | 013 | `attempt_base` instead of resetting `attempt_count` on requeue | Accepted |
@@ -154,7 +154,16 @@ One entry per decision, written when it is made. Each answers: problem, options,
   - Both runs dropped some submits (API under load on the same laptop). The comparison is within a run, so it still holds.
   - The second run's `due` peak was read over a window that overlapped the first run, so ignore that one number.
 - **Proposed (not built yet):** a topic per priority (`jobs.high`, `jobs.normal`, `jobs.low`, chosen by the scheduler from `run.priority`). Plus a reserve: NORMAL/LOW may use at most `slots − 2` handler slots per worker, and HIGH may use all of them. Without the reserve, separate topics alone do not help a worker whose slots are full.
-- **Decision:** _pending: build and re-run the worker-bound case to measure HIGH p99_
+- **After (same day, same commands, one topic per priority + 2 of 8 slots reserved for HIGH):**
+
+  | Case | HIGH p50 / p99 | NORMAL p50 / p99 | Processed |
+  |---|---|---|---|
+  | 250/s (all 15,001 delivered), 100 ms jobs: worker-bound | **0.36 s / 0.71 s** (was 12.9 s / 63.3 s) | 28.0 s / 61.1 s (was 13.7 s / 64.2 s) | 106/s (was 109/s) |
+  | 800/s (794 delivered), 10 ms jobs: scheduler-bound | **0.86 s / 1.60 s** (was 3.5 s / 9.9 s) | 15.8 s / 24.1 s (was 11.3 s / 17.7 s) | 571/s (was 619/s) |
+
+  - Worker-bound, the case that failed: HIGH p99 dropped from 63 s to 0.71 s, about 89× better. Its own topic gets it past the Kafka backlog, and the reserved slots get it past full workers. NORMAL p99 stayed about the same. Throughput stayed about the same (106 vs 109/s), so the 2 reserved slots per worker cost nothing visible at this load.
+  - Scheduler-bound: HIGH p99 also went from 9.9 s to 1.6 s, because the part of its wait that used to be in Kafka is gone. **Open:** NORMAL got worse here (p99 17.7 → 24.1 s, processed 619 → 571/s). It is unexplained: the delivered rate also differed (777 vs 794/s), this is one run each, and the load is above the 500/s target where the scheduler is the known bottleneck (ADR-008). Re-check after the ADR-008 fix before drawing a conclusion.
+- **Decision:** one topic per priority, plus a HIGH reserve of `worker.high-reserve` (2) of `worker.handler-threads` (8) slots, enforced by `HandlerSlots` (two semaphores). The scheduler picks the topic from `run.priority`. Each topic has its own listener and consumer threads (`worker.consumers.high/normal/low` = 2/3/1). Runs still in the old `jobs` topic at deploy time need no migration: their QUEUED lease expires, and the reaper sends them back through the new topics.
 - **Trade-off:** more topics and listener containers. The reserve leaves up to 2 slots per worker idle when there is no HIGH work. Strict priority could starve LOW under constant HIGH load; the reserve caps that, because NORMAL/LOW keep `slots − 2`.
 
 ### ADR-011: Kafka partitions vs worker count

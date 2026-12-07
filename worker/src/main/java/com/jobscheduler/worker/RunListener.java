@@ -1,6 +1,7 @@
 package com.jobscheduler.worker;
 
 import com.jobscheduler.common.domain.JobRun;
+import com.jobscheduler.common.domain.Priority;
 import com.jobscheduler.common.execution.RunExecutor;
 import com.jobscheduler.common.metrics.LatencyTimers;
 import com.jobscheduler.common.messaging.Topics;
@@ -11,11 +12,12 @@ import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
 import jakarta.annotation.PreDestroy;
 import java.time.Duration;
+import java.util.EnumMap;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.slf4j.Logger;
@@ -26,10 +28,12 @@ import org.springframework.kafka.support.Acknowledgment;
 import org.springframework.stereotype.Component;
 
 /**
- * Consumes runIds from Kafka and runs them.
+ * Consumes runIds from Kafka and runs them. One listener per priority topic (ADR-010), each with its own consumer
+ * threads, so a NORMAL backlog in Kafka never sits in front of a HIGH run. All three share the handler slots, with
+ * a reserve only HIGH may use ({@link HandlerSlots}).
  *
  * <ol>
- *   <li>No free handler thread? Wait up to {@code worker.slot-wait-ms} for one, then nack: Kafka redelivers
+ *   <li>No free handler slot for this priority? Wait up to {@code worker.slot-wait-ms} for one, then nack: Kafka redelivers
  *       the record shortly. Nothing is claimed. (Nacking at once capped throughput at ~100/s: ADR-021.)</li>
  *   <li>Claim in Postgres (QUEUED -> RUNNING). This is the guard against duplicate delivery.</li>
  *   <li>Commit the Kafka offset, only after the claim. A crash before the claim means redelivery.</li>
@@ -47,40 +51,60 @@ public class RunListener {
     private final WorkerIdentity identity;
     private final MeterRegistry meters;
     private final int leaseSeconds;
-    private final Semaphore slots;
+    private final HandlerSlots slots;
     private final long slotWaitMs;
-    private final Counter nacks;
-    private final Timer slotWait;
+    private final Map<Priority, Counter> nacks = new EnumMap<>(Priority.class);
+    private final Map<Priority, Timer> slotWait = new EnumMap<>(Priority.class);
     private final Timer slotHold;
     private final ExecutorService pool;
 
     public RunListener(RunRepository runs, RunExecutor executor, WorkerIdentity identity, MeterRegistry meters,
                        @Value("${jobs.lease-seconds:30}") int leaseSeconds,
                        @Value("${worker.handler-threads:8}") int handlerThreads,
+                       @Value("${worker.high-reserve:2}") int highReserve,
                        @Value("${worker.slot-wait-ms:2000}") long slotWaitMs) {
         this.runs = runs;
         this.executor = executor;
         this.identity = identity;
         this.meters = meters;
         this.leaseSeconds = leaseSeconds;
-        this.slots = new Semaphore(handlerThreads);
+        this.slots = new HandlerSlots(handlerThreads, highReserve);
         this.slotWaitMs = slotWaitMs;
-        this.nacks = meters.counter("worker_nacks_total");
-        this.slotWait = LatencyTimers.fast(meters, "worker_slot_wait");   // consumer thread waiting for a slot
+        for (Priority p : Priority.values()) { // series at 0 from startup, see RunExecutor
+            String tag = p.name();
+            nacks.put(p, meters.counter("worker_nacks_total", "priority", tag));
+            slotWait.put(p, LatencyTimers.fast(meters, "worker_slot_wait", "priority", tag)); // consumer waiting
+        }
         this.slotHold = LatencyTimers.slow(meters, "worker_slot_hold");   // whole run incl. DB work around handler
         // Saturation: busy == capacity means new messages are being nacked (ADR-017, ADR-011).
-        Gauge.builder("worker_handler_slots", () -> handlerThreads).register(meters); // gauge(name, int) is weak-ref
-        meters.gauge("worker_handler_slots_busy", slots, s -> handlerThreads - s.availablePermits());
-        LatencyTimers.fast(meters, "worker_claim", "result", "claimed"); // series at 0 from startup, see RunExecutor
+        Gauge.builder("worker_handler_slots", slots, HandlerSlots::total).register(meters);
+        Gauge.builder("worker_handler_slots_busy", slots, HandlerSlots::busy).register(meters);
+        LatencyTimers.fast(meters, "worker_claim", "result", "claimed");
         LatencyTimers.fast(meters, "worker_claim", "result", "skipped");
         this.pool = Executors.newFixedThreadPool(handlerThreads);
-        log.info("Worker {} ready with {} handler threads", identity.id(), handlerThreads);
+        log.info("Worker {} ready with {} handler threads ({} reserved for HIGH)",
+                identity.id(), handlerThreads, highReserve);
     }
 
-    @KafkaListener(topics = Topics.JOBS, concurrency = "${worker.consumers:3}")
-    public void onMessage(ConsumerRecord<String, String> record, Acknowledgment ack) {
-        if (!acquireSlot()) {
-            nacks.increment();
+    @KafkaListener(topics = Topics.HIGH, concurrency = "${worker.consumers.high:2}")
+    public void onHigh(ConsumerRecord<String, String> record, Acknowledgment ack) {
+        handle(record, ack, Priority.HIGH);
+    }
+
+    @KafkaListener(topics = Topics.NORMAL, concurrency = "${worker.consumers.normal:3}")
+    public void onNormal(ConsumerRecord<String, String> record, Acknowledgment ack) {
+        handle(record, ack, Priority.NORMAL);
+    }
+
+    @KafkaListener(topics = Topics.LOW, concurrency = "${worker.consumers.low:1}")
+    public void onLow(ConsumerRecord<String, String> record, Acknowledgment ack) {
+        handle(record, ack, Priority.LOW);
+    }
+
+    /** The topic decides the slot pool: a run's lane is the topic the scheduler put it on. */
+    private void handle(ConsumerRecord<String, String> record, Acknowledgment ack, Priority lane) {
+        if (!acquireSlot(lane)) {
+            nacks.get(lane).increment();
             ack.nack(BACK_OFF_WHEN_FULL);
             return;
         }
@@ -109,14 +133,14 @@ public class RunListener {
                     // Run stays RUNNING until its lease expires and the reaper (weeks 5-6) recovers it.
                     log.error("Run {} failed outside its handler", run.id(), e);
                 } finally {
-                    slots.release();
+                    slots.release(lane);
                     slotHold.record(System.nanoTime() - holdStart, TimeUnit.NANOSECONDS);
                 }
             });
             handedOff = true;
         } finally {
             if (!handedOff) {
-                slots.release();
+                slots.release(lane);
             }
         }
     }
@@ -126,15 +150,15 @@ public class RunListener {
      * pauses this consumer for 200 ms while slots sit idle. The bound keeps long jobs from stalling the poll loop:
      * worst case max-poll-records (50) x 2 s = 100 s, under Kafka's max.poll.interval.ms (300 s).
      */
-    private boolean acquireSlot() {
+    private boolean acquireSlot(Priority lane) {
         long start = System.nanoTime();
         try {
-            return slots.tryAcquire(slotWaitMs, TimeUnit.MILLISECONDS);
+            return slots.tryAcquire(lane, slotWaitMs);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt(); // shutting down: nack, the record is redelivered elsewhere
             return false;
         } finally {
-            slotWait.record(System.nanoTime() - start, TimeUnit.NANOSECONDS);
+            slotWait.get(lane).record(System.nanoTime() - start, TimeUnit.NANOSECONDS);
         }
     }
 

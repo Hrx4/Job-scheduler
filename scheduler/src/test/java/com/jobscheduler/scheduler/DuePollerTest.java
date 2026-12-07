@@ -69,7 +69,7 @@ class DuePollerTest {
 
         Set<String> keys = ConcurrentHashMap.newKeySet();
         try (KafkaConsumer<String, String> consumer = consumer()) {
-            consumer.subscribe(List.of(Topics.JOBS));
+            consumer.subscribe(Topics.ALL);
             await().atMost(Duration.ofSeconds(15)).until(() -> {
                 consumer.poll(Duration.ofMillis(200)).forEach(r -> {
                     assertThat(r.value()).isEqualTo(r.key()); // message = runId
