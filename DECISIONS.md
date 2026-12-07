@@ -15,19 +15,20 @@ One entry per decision, written when it is made. Each answers: problem, options,
 | 005 | Several schedulers polling with SKIP LOCKED, no leader | Accepted |
 | 006 | Misfire policy: run once, then skip to next fire time | Accepted |
 | 007 | Postgres lease vs Redis lock | Accepted (measured): keep Postgres |
-| 008 | Polling interval and batch size | Open: needs experiment |
+| 008 | Polling interval and batch size | Data in: defaults meet 500/s; ceiling ~566/s from the fixed sleep |
 | 009 | Lease length and heartbeat interval | In progress: first data in, lease length still open |
-| 010 | One topic vs a topic per priority | Open: needs experiment |
+| 010 | One topic vs a topic per priority | Measured: one topic fails when workers are the bottleneck; split proposed |
 | 011 | Kafka partitions vs worker count | Open: needs experiment |
 | 012 | Default job timeout | Open: needs experiment |
 | 013 | `attempt_base` instead of resetting `attempt_count` on requeue | Accepted |
 | 014 | Idempotency key stores a request hash; reuse with a different body is 409 | Accepted |
 | 015 | Plain JDBC (`NamedParameterJdbcTemplate`), not JPA | Accepted |
 | 016 | Kafka message carries only the `runId` | Accepted |
-| 017 | Worker: claim on the consumer thread, run on a handler pool, nack when full | Accepted |
+| 017 | Worker: claim on the consumer thread, run on a handler pool, nack when full | Accepted; revised by 021 |
 | 018 | Heartbeat doubles as the cancel checkpoint; lost ownership interrupts the handler | Accepted |
 | 019 | End-to-end test runs all three Spring apps in one JVM, not Docker images | Accepted |
 | 020 | Metrics: fixed-bucket histograms, series pre-registered at 0, SLO as an exact bucket share | Accepted (measured) |
+| 021 | Worker waits briefly for a handler slot instead of nacking at once | Accepted (measured; see results) |
 
 ---
 
@@ -109,8 +110,14 @@ One entry per decision, written when it is made. Each answers: problem, options,
 - **Experiment:** interval 100 ms / 500 ms / 2 s × batch 50 / 500 / 2000.
 - **Measure:** job start delay (`job_start_delay_seconds`), database CPU.
 - **How to decide:** the smallest database load that still meets p99 start delay < 2 s.
-- **Data:** _TBD_
-- **Decision:** _TBD_
+- **Data (2026-12-07, defaults 500 ms / batch 500, from the ADR-021 load runs, after the worker fix):**
+  - At 500 jobs/s: 1.69 polls/s, 282 runs per poll on average, poll 87 ms. Start p99 1.0 s, so the target is met.
+  - At 1,000 jobs/s offered: 1.25 polls/s, 451 runs per poll, poll 292 ms. That gives 566 queued/s, the ceiling.
+  - Cause: the poller sleeps the full 500 ms after every poll, even one that came back full. The cycle is poll time + 500 ms, so throughput ≈ batch ÷ (poll time + 0.5 s).
+  - Poll time grows with the batch (87 ms → 292 ms), most of it waiting for Kafka acks for the whole batch.
+  - Workers were not the limit at 1,000/s (0 nacks, slot hold 19 ms).
+- **Candidate fix (not built yet):** when a poll comes back full, poll again at once instead of sleeping. Idle load stays at 2 polls/s and the ceiling is set by poll time alone. The interval × batch grid above still needs running.
+- **Decision:** _TBD_ (target met with the defaults; fix above only needed beyond ~550 jobs/s per scheduler)
 - **Trade-off:** _TBD_
 
 ### ADR-009: Lease length and heartbeat interval
@@ -134,9 +141,21 @@ One entry per decision, written when it is made. Each answers: problem, options,
 - **Experiment:** build a low-priority backlog, then submit high-priority jobs.
 - **Measure:** p99 start delay of high-priority jobs under each design.
 - **How to decide:** split topics only if the single topic delays high-priority jobs badly.
-- **Data:** _TBD_
-- **Decision:** _TBD_
-- **Trade-off:** _TBD_
+- **Data (2026-12-07, one topic, laptop, `scripts/load-test.ps1 -HighPct 5`, exact first-attempt start delay from Postgres):** priority only acts where the backlog sits.
+
+  | Case | Where the backlog sits | HIGH p50 / p99 | NORMAL p50 / p99 |
+  |---|---|---|---|
+  | 800/s (777 delivered), 10 ms jobs: scheduler-bound | Postgres (`due` peak 9,598), plus 4,338 already in Kafka | 3.5 s / 9.9 s | 11.3 s / 17.7 s |
+  | 250/s (239 delivered), 100 ms jobs: worker-bound (needs ~25 slots, 16 exist) | Kafka (`queued` peak 7,353) | 12.9 s / 63.3 s | 13.7 s / 64.2 s |
+
+  - When the backlog waits in Postgres, the poller's `ORDER BY priority` works: HIGH starts about 3× sooner. It still waits seconds behind whatever was already published.
+  - When workers are the bottleneck, the backlog waits in the single FIFO topic. **Priority has no effect there:** HIGH and NORMAL p99 are within 1 s of each other at about 64 s.
+  - The worker-bound case is the normal one for real jobs (seconds to minutes long). So one topic fails the test: high-priority jobs are delayed badly.
+  - Both runs dropped some submits (API under load on the same laptop). The comparison is within a run, so it still holds.
+  - The second run's `due` peak was read over a window that overlapped the first run, so ignore that one number.
+- **Proposed (not built yet):** a topic per priority (`jobs.high`, `jobs.normal`, `jobs.low`, chosen by the scheduler from `run.priority`). Plus a reserve: NORMAL/LOW may use at most `slots − 2` handler slots per worker, and HIGH may use all of them. Without the reserve, separate topics alone do not help a worker whose slots are full.
+- **Decision:** _pending: build and re-run the worker-bound case to measure HIGH p99_
+- **Trade-off:** more topics and listener containers. The reserve leaves up to 2 slots per worker idle when there is no HIGH work. Strict priority could starve LOW under constant HIGH load; the reserve caps that, because NORMAL/LOW keep `slots − 2`.
 
 ### ADR-011: Kafka partitions vs worker count
 - **Experiment:** scale workers from 1 to 12.
@@ -196,6 +215,7 @@ One entry per decision, written when it is made. Each answers: problem, options,
   - With Spring Kafka's default `poll-timeout` of 5 s, attempts started in waves of 16 exactly 5 s apart. All 101 took about 30 s, and the last job's start delay was 35 s. Cause: after a `nack`, the paused consumer only resumes when `poll()` returns, and `poll()` waits its full timeout.
   - With `spring.kafka.listener.poll-timeout: 200ms`, all 101 started within about 3 s of submit (warm workers). Max start delay was 2.1 s, which is just the queue for 16 slots during the burst.
   - Lesson: a `nack`-when-full design needs a short poll timeout. The cost is more empty polls while idle.
+- **Revised by ADR-021:** under load, nacking at once capped throughput at about 100 jobs/s. The worker now waits up to 2 s for a slot before nacking.
   - Also seen (again on 2026-11-23: cold p50 6.9 s / p99 10 s, then warm p50 0.82 s / p99 2.26 s): right after the workers restart, the first jobs waited about 11 s. That was the consumer group rebalance, not steady-state behaviour. It matters for ADR-009 (recovery time) and for rolling deploys.
 
 ### ADR-018: Heartbeat doubles as the cancel checkpoint
@@ -243,3 +263,40 @@ One entry per decision, written when it is made. Each answers: problem, options,
 
   Same run, from the metrics: warm claim p50 3 ms / p99 25 ms; scheduler poll p50 2 ms / p99 73 ms; max batch 38; peak busy slots 2 of 16. Workers were nowhere near saturated, so the warm tail of about 2 s is the 500 ms poll interval plus Kafka delivery, not capacity. That is input for ADR-008. The cold 10 s is the consumer-group join after a restart (ADR-009, ADR-017).
 - **Trade-off:** pre-registration only covers known label values; a new job type gets its series at first use. Bucket edges are a guess about which questions matter; adding an edge is cheap if a new SLO needs one.
+
+### ADR-021: Load test, and the ~100 jobs/s ceiling caused by nack-when-full
+- **Setup:** `scripts/load-test.ps1` (k6 at a fixed arrival rate inside the compose network, then exact numbers from Postgres). Laptop, Docker Compose, 1 api, 1 scheduler, 2 workers × 3 consumers × 8 handler slots, 12 partitions. Jobs: `GENERATE_REPORT` with 10 ms of work. One unmeasured warm-up run (50/s) before each series.
+- **Two invalid runs, discarded:** the laptop went into Modern Standby mid-run, and k6 recorded a 2 h 16 min request. The script now keeps Windows awake while it runs and marks a run INVALID if k6 takes more than 60 s longer than planned. A cold API right after wake also dropped submits (280 at 100/s), so a run with `dropped_iterations > 0` does not count as delivered load.
+- **Before (2026-12-07, nack at once when all 8 slots are busy):**
+
+  | Offered | Processed | Start p50 | Start p99 | ≤ 2 s | Peak Kafka backlog | Peak busy slots |
+  |---|---|---|---|---|---|---|
+  | 150/s | 95/s | 6.5 s | 35.3 s | 25.9 % | 1,846 | 10 / 16 |
+  | 200/s (195 delivered) | 95/s | 17.5 s | 60.5 s | 9.7 % | 4,577 | 13 / 16 |
+  | 250/s | 107/s | 29.1 s | 63.4 s | 5.7 % | 8,155 | 8 / 16 |
+
+  Submit API p99 stayed 8–19 ms on clean runs, so the API was never the limit. The scheduler kept up too (oldest due run about 0.5 s), and the worker DB pool never had a waiting thread.
+- **Diagnosis (Spring Kafka's listener timer, during the 250/s run):** 117 listener calls/s at 3 ms each, of which 99/s were claims. Six consumer threads that are 3 ms busy per record could do about 2,000/s, so the consumers were mostly idle. The other ~18 calls/s were nacks: all 8 slots were busy, so the record was nacked, and each nack pauses that consumer for 200 ms. 18 × 0.2 s ≈ 3.6 of the 6 consumers asleep at any moment. Meanwhile a 10 ms job frees its slot in tens of milliseconds, so slots emptied while the consumers that could fill them were asleep. ADR-017's "nack at once" kept long jobs from stalling the poll loop, but for short jobs it made the pause itself the bottleneck.
+- **Decision:** wait up to `worker.slot-wait-ms` (2 s) for a slot, then nack. A short job frees a slot long before 2 s, so the wait replaces the 200 ms pause with milliseconds. A long job still gets the nack, and the poll loop cannot stall: worst case 50 records × 2 s = 100 s, under `max.poll.interval.ms` (300 s). New metrics: `worker_nacks_total`, `worker_slot_wait_seconds`, `worker_slot_hold_seconds` (the whole run, including the DB work around the handler).
+- **Trade-off:** a consumer that waits does not poll its other partitions. With long jobs and a full worker, records on that consumer's partitions wait up to 2 s longer before being nacked and offered again.
+- **After (same day, same setup, `worker.slot-wait-ms: 2000`):**
+
+  | Offered | Processed | Start p50 | Start p99 | ≤ 2 s | Peak Kafka backlog | Peak busy slots |
+  |---|---|---|---|---|---|---|
+  | 200/s | 201/s | 0.36 s | 0.66 s | 100 % | 104 | 16 / 16 |
+  | 250/s | 251/s | 0.40 s | 0.72 s | 100 % | 134 | 16 / 16 |
+  | 400/s | 401/s | 0.49 s | 0.86 s | 100 % | 191 | 16 / 16 |
+
+  The 100/s and 150/s runs right after the redeploy dropped 286 and 235 submits (the cold API again). Even so, the processed rate matched what was delivered, p99 was 2.6 s and 0.7 s, and the drain took 0.5 s and 0.4 s.
+  - At 250/s, start p50 went from 29.1 s to 0.40 s, and the Kafka backlog peak from 8,155 to 134. Every job drained within 0.4 s of the last submit.
+  - Inside the worker at 400/s: 0 nacks/s; slot wait 4.3 ms on average; slot hold 16.3 ms (10.6 ms handler + about 5.7 ms of Postgres around it: job lookup, attempt insert, fenced completion); claim 2.2 ms; host CPU 45 %. Busy slots now show 16/16 at peak, as they should: the slots are doing work, not sitting idle.
+  - Rough slot capacity: 16 slots ÷ 16.3 ms ≈ 980 runs/s for 10 ms jobs. For longer jobs capacity scales with slots ÷ job length, which is what ADR-011 sizes.
+- **Past the target (same setup):**
+
+  | Offered | Delivered | Processed | Start p50 | Start p99 | ≤ 2 s | Peak due (waiting for poll) | Peak oldest due |
+  |---|---|---|---|---|---|---|---|
+  | 500/s | 500/s | 500/s | 0.56 s | 1.00 s | 100 % | 241 | 0.48 s |
+  | 750/s | 710/s (2,409 dropped) | 665/s | 2.48 s | 6.19 s | 29.0 % | 2,413 | 3.59 s |
+  | 1,000/s | 942/s (2,519 dropped) | 589/s | 18.8 s | 38.3 s | 4.3 % | 21,211 | 36.8 s |
+
+  **The 500 jobs/s design target is met:** 30,000 jobs, 0 failures, 0 extra attempts, p99 start delay 1.0 s, drained 0.4 s after the last submit. Above about 550/s the backlog moves from Kafka to `due`. The bottleneck is now the scheduler's fixed 500 ms sleep between polls (ADR-008), not the worker. The API also started dropping submits at 750/s and up (submit p99 about 2 s). All of this runs on one laptop shared with k6, so treat the 750/1,000 numbers as "where the next limit is", not as hardware capacity.

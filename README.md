@@ -40,6 +40,8 @@ other local projects), Kafka 9092.
 docker compose --profile apps up -d --build
 docker compose --profile apps up -d --scale worker=4      # more workers
 powershell -File scripts/smoke-test.ps1                   # 100 jobs end to end, checks no duplicates
+powershell -File scripts/load-test.ps1 -Rate 500           # k6 at 500 jobs/s for 60 s, exact numbers (ADR-021)
+powershell -File scripts/load-test.ps1 -Rate 250 -HighPct 5   # priority mix, start delay per priority (ADR-010)
 powershell -File scripts/chaos-kill-worker.ps1            # kill a worker mid-job, time crash recovery
 mvn -pl worker test -Dtest=LockBenchmarkTest -Dbenchmark=true -Dsurefire.failIfNoSpecifiedTests=false
                                                           # Postgres lease vs Redis lock (ADR-007)
@@ -139,4 +141,4 @@ Cron uses Spring's 6-field format: `second minute hour day-of-month month day-of
 | 3–4 ✅ | Scheduler poller (SKIP LOCKED), Kafka, many workers, retries, DEAD state   | Survive failures, scale out     |
 | 5–6 ✅ | Claim + fencing, heartbeats, reaper, timeouts; Redis lock variant          | No double run, crash recovery   |
 | 7 ✅  | Cron, misfire policy, pause/resume, idempotency keys; Testcontainers tests | Recurring jobs, safe retries    |
-| 8     | Metrics ✅, Grafana dashboard ✅, chaos test ✅; k6 load test next           | Measured numbers                |
+| 8 ✅  | Metrics, Grafana dashboard, chaos test, k6 load test (500 jobs/s met)    | Measured numbers                |

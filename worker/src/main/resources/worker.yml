@@ -32,6 +32,7 @@ worker:
   id: ${WORKER_ID:}            # blank = hostname; a random suffix is always added
   consumers: 3                 # Kafka consumer threads; total across workers is capped by 12 partitions
   handler-threads: 8           # jobs running at once in this instance
+  slot-wait-ms: 2000           # when all handler threads are busy, wait this long for one before nacking (ADR-021)
 
 jobs:
   lease-seconds: 30            # claim lease; each heartbeat pushes it this far ahead

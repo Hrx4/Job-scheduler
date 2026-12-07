@@ -102,7 +102,10 @@
       "description": "claimed = run started; skipped = duplicate delivery, cancelled or already taken. Skips are normal at-least-once noise; a high share means redelivery storms.",
       "gridPos": { "h": 8, "w": 8, "x": 16, "y": 15 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
-      "targets": [ { "refId": "A", "expr": "sum by (result) (rate(worker_claim_seconds_count[1m]))", "legendFormat": "{{result}}" } ],
+      "targets": [
+        { "refId": "A", "expr": "sum by (result) (rate(worker_claim_seconds_count[1m]))", "legendFormat": "{{result}}" },
+        { "refId": "B", "expr": "sum(rate(worker_nacks_total[1m]))", "legendFormat": "nacked (worker full, 200 ms pause each)" }
+      ],
       "fieldConfig": { "defaults": { "unit": "reqps", "custom": { "fillOpacity": 10 } }, "overrides": [] }
     },
 
