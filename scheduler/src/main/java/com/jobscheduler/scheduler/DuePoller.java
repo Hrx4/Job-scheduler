@@ -14,6 +14,8 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.IntSupplier;
+import java.util.function.LongSupplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
@@ -45,6 +47,7 @@ public class DuePoller {
     private final KafkaTemplate<String, String> kafka;
     private final int batchSize;
     private final int queuedLeaseSeconds;
+    private final long maxDrainMs;
     private final Counter queuedTotal;
     private final Counter publishFailures;
     private final io.micrometer.core.instrument.Timer pollTimer;
@@ -53,7 +56,8 @@ public class DuePoller {
     public DuePoller(RunRepository runs, JobRepository jobs, NextRunPlanner planner, TransactionTemplate tx,
                      KafkaTemplate<String, String> kafka, MeterRegistry meters,
                      @Value("${scheduler.batch-size:500}") int batchSize,
-                     @Value("${scheduler.queued-lease-seconds:60}") int queuedLeaseSeconds) {
+                     @Value("${scheduler.queued-lease-seconds:60}") int queuedLeaseSeconds,
+                     @Value("${scheduler.max-drain-ms:5000}") long maxDrainMs) {
         this.runs = runs;
         this.jobs = jobs;
         this.planner = planner;
@@ -61,6 +65,7 @@ public class DuePoller {
         this.kafka = kafka;
         this.batchSize = batchSize;
         this.queuedLeaseSeconds = queuedLeaseSeconds;
+        this.maxDrainMs = maxDrainMs;
         this.queuedTotal = meters.counter("runs_queued_total");
         this.publishFailures = meters.counter("runs_publish_failures_total");
         // ADR-008: cost of one poll (queue in Postgres + publish + wait for acks) vs how many runs it moved.
@@ -68,8 +73,33 @@ public class DuePoller {
         this.batchSizes = DistributionSummary.builder("scheduler_batch_size").register(meters);
     }
 
+    /**
+     * One scheduled tick. A full batch means more runs are already due, so poll again at once instead of sleeping
+     * the interval (ADR-008: the fixed sleep capped throughput at ~566 runs/s). The drain is capped at
+     * {@code scheduler.max-drain-ms} so a tick always ends; the reaper and gauges run on their own scheduler
+     * threads (spring.task.scheduling.pool.size), so a long drain cannot stall crash recovery.
+     */
     @Scheduled(fixedDelayString = "${scheduler.poll-interval-ms:500}")
     public void poll() {
+        drain(this::pollOnce, batchSize, System::nanoTime,
+                System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(maxDrainMs));
+    }
+
+    /**
+     * Calls {@code pollOnce} while it returns a full batch and {@code clock} is before {@code deadline}.
+     * Returns how many polls ran. The clock is a parameter so the test can control time exactly.
+     */
+    static int drain(IntSupplier pollOnce, int batchSize, LongSupplier clock, long deadline) {
+        int polls = 0;
+        int size;
+        do {
+            size = pollOnce.getAsInt();
+            polls++;
+        } while (size >= batchSize && clock.getAsLong() < deadline);
+        return polls;
+    }
+
+    private int pollOnce() {
         long start = System.nanoTime();
         List<JobRun> queued = tx.execute(s -> queueBatch());
         int size = queued == null ? 0 : queued.size();
@@ -79,6 +109,7 @@ public class DuePoller {
         }
         pollTimer.record(System.nanoTime() - start, TimeUnit.NANOSECONDS);
         batchSizes.record(size);
+        return size;
     }
 
     private List<JobRun> queueBatch() {

@@ -43,7 +43,9 @@ docker compose --profile apps up -d --scale worker=4      # more workers
 powershell -File scripts/smoke-test.ps1                   # 100 jobs end to end, checks no duplicates
 powershell -File scripts/load-test.ps1 -Rate 500           # k6 at 500 jobs/s for 60 s, exact numbers (ADR-021)
 powershell -File scripts/load-test.ps1 -Rate 250 -HighPct 5   # priority mix, start delay per priority (ADR-010)
+powershell -File scripts/drain-test.ps1 -Workers 3        # drain 30k queued runs with N workers (ADR-011)
 powershell -File scripts/chaos-kill-worker.ps1            # kill a worker mid-job, time crash recovery
+powershell -File scripts/lease-test.ps1 -Lease 20 -HeartbeatMs 5000   # recovery + false takeovers per lease (ADR-009)
 mvn -pl worker test -Dtest=LockBenchmarkTest -Dbenchmark=true -Dsurefire.failIfNoSpecifiedTests=false
                                                           # Postgres lease vs Redis lock (ADR-007)
 docker compose --profile apps down                        # stop (add -v to wipe the database)

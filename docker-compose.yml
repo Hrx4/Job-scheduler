@@ -88,7 +88,11 @@ services:
   worker:
     profiles: [apps]
     build: { context: ., args: { MODULE: worker } }
-    environment: *app-env
+    environment:
+      <<: *app-env
+      # Overridable for the lease experiment (ADR-009): LEASE_SECONDS=20 HEARTBEAT_MS=5000 docker compose ...
+      JOBS_LEASE_SECONDS: ${LEASE_SECONDS:-20}
+      JOBS_HEARTBEAT_INTERVAL_MS: ${HEARTBEAT_MS:-5000}
     depends_on:
       postgres: { condition: service_healthy }
       kafka: { condition: service_healthy }

@@ -15,10 +15,10 @@ One entry per decision, written when it is made. Each answers: problem, options,
 | 005 | Several schedulers polling with SKIP LOCKED, no leader | Accepted |
 | 006 | Misfire policy: run once, then skip to next fire time | Accepted |
 | 007 | Postgres lease vs Redis lock | Accepted (measured): keep Postgres |
-| 008 | Polling interval and batch size | Data in: defaults meet 500/s; ceiling ~566/s from the fixed sleep |
-| 009 | Lease length and heartbeat interval | In progress: first data in, lease length still open |
+| 008 | Polling interval and batch size | Accepted (measured): drain loop when batch is full; scheduler now 776/s |
+| 009 | Lease length and heartbeat interval | Accepted (measured) |
 | 010 | One topic vs a topic per priority | Accepted (measured): topic per priority + 2 slots reserved for HIGH |
-| 011 | Kafka partitions vs worker count | Open: needs experiment |
+| 011 | Kafka partitions vs worker count | Accepted (measured) |
 | 012 | Default job timeout | Open: needs experiment |
 | 013 | `attempt_base` instead of resetting `attempt_count` on requeue | Accepted |
 | 014 | Idempotency key stores a request hash; reuse with a different body is 409 | Accepted |
@@ -116,8 +116,23 @@ One entry per decision, written when it is made. Each answers: problem, options,
   - Cause: the poller sleeps the full 500 ms after every poll, even one that came back full. The cycle is poll time + 500 ms, so throughput ≈ batch ÷ (poll time + 0.5 s).
   - Poll time grows with the batch (87 ms → 292 ms), most of it waiting for Kafka acks for the whole batch.
   - Workers were not the limit at 1,000/s (0 nacks, slot hold 19 ms).
-- **Candidate fix (not built yet):** when a poll comes back full, poll again at once instead of sleeping. Idle load stays at 2 polls/s and the ceiling is set by poll time alone. The interval × batch grid above still needs running.
-- **Decision:** _TBD_ (target met with the defaults; fix above only needed beyond ~550 jobs/s per scheduler)
+- **Fix:** when a poll comes back full, poll again at once instead of sleeping. A tick is capped at `scheduler.max-drain-ms` (5 s). Idle load stays at 2 polls/s.
+  - Found while building it: all `@Scheduled` tasks (poller, reaper, backlog gauges) shared Spring's default single scheduler thread. A long drain would have stopped crash recovery. Each now has its own thread (`spring.task.scheduling.pool.size: 3`).
+  - `DrainLoopTest` checks the loop with a fake clock. A first version using real `sleep` failed on Windows, where `sleep(10)` took far longer than 10 ms.
+- **After (2026-12-08, same commands):**
+
+  | Run | Scheduler output | Peak `due` | Peak oldest due | Processed | Start p99 |
+  |---|---|---|---|---|---|
+  | 1,000/s (972 delivered) | 776 queued/s (was ~566 cap) | 1,033 (was 21,211) | 0.89 s (was 36.8 s) | 537/s (was 589/s) | 53.2 s (was 38.3 s) |
+  | 800/s, 5 % HIGH (all 48,001 delivered) | — | 492 (was 13,122) | 0.62 s | 679/s (was 571/s) | NORMAL 12.8 s (was 24.1 s), HIGH 0.88 s (was 1.6 s) |
+
+  - The scheduler is no longer the bottleneck: the backlog waiting for a poll fell 20×. The ADR-010 open question is answered: the NORMAL slowdown at 800/s was this scheduler ceiling. With it gone, NORMAL p99 halved, and throughput went from 571 to 679/s.
+  - **At 1,000/s, end-to-end throughput did not improve (537 vs 589/s):** the backlog moved to Kafka (33,343 queued), so the workers are now the limit.
+    - Mid-run, workers claimed 325/s with 0 nacks. A slot was held 24 ms (it was 16 ms at 400/s; the laptop CPU was at 66 %, shared by k6, the API, Kafka and Postgres).
+    - NORMAL may use only 12 of the 16 slots (ADR-010 reserve), so NORMAL capacity ≈ 12 ÷ 24 ms ≈ 500/s, which matches what was measured.
+    - Before this fix, the scheduler's ~589/s ceiling hid that limit.
+- **Decision:** keep the drain loop and the 3 scheduler threads; defaults stay 500 ms / batch 500. The interval × batch grid is no longer needed for the 500/s target: the scheduler now delivers 776/s on this laptop and is no longer the bottleneck. Next limit: worker capacity (ADR-011).
+- **Trade-off:** under constant overload the poller runs back to back for up to 5 s per tick, so Postgres sees continuous `SKIP LOCKED` batches instead of 2 per second. That is the intended behaviour, but it is more database load while a backlog drains.
 - **Trade-off:** _TBD_
 
 ### ADR-009: Lease length and heartbeat interval
@@ -133,8 +148,28 @@ One entry per decision, written when it is made. Each answers: problem, options,
 
   - **Finding:** the lease was not the first bottleneck. The re-queued message is keyed by `runId`, so it lands on the dead worker's partition. It waits there until Kafka notices the dead consumer (`session.timeout.ms`) and rebalances. Total ≈ kill + 45 s matched the default timeout.
   - All 6 trials: attempt 1 was closed as `LEASE_EXPIRED` and attempt 2 ran on the surviving worker. No duplicate attempts.
-- **Decision so far:** worker `session.timeout.ms = 10000`, `heartbeat.interval.ms = 3000`.
-- **Still open:** recovery is now bounded by the lease itself, about 30–35 s against the target of "< 30 s". Meeting it needs a shorter lease, for example 20 s with a 5 s heartbeat. That is the second half of this experiment: measure recovery *and* false takeovers of slow-but-healthy jobs before choosing.
+- **Decision (part 1):** worker `session.timeout.ms = 10000`, `heartbeat.interval.ms = 3000`. After that, recovery was bounded by the lease itself, about 30–35 s against the target of "< 30 s".
+- **Data, part 2 (2026-12-08, `scripts/lease-test.ps1`, 2 workers, reaper every 5 s, Kafka session 10 s):** for each setting:
+  - Recovery: 3 SIGKILLs of the worker running a 60 s job, as above.
+  - False takeovers: 6 healthy 60 s jobs run while a 30,000-run backlog of 10 ms jobs drains through the same Postgres (the ADR-011 load, about 640 runs/s).
+  - Heartbeat gap: from the new `job_heartbeat_gap` histogram, the time between two lease renewals, measured after the UPDATE returns.
+
+  | Lease / heartbeat | Crash → rerun (3 kills) | False takeovers | Gap avg / max | Margin (lease − max gap) | Lease writes per running job |
+  |---|---|---|---|---|---|
+  | 30 s / 10 s | 30.3 / 31.2 / 33.4 s | 0 of 6 | 10.36 / 11.95 s | 18.05 s | 0.1/s |
+  | 20 s / 5 s | 23.8 / 22.8 / 23.6 s | 0 of 6 | 5.00 / 5.04 s | 14.96 s | 0.2/s |
+  | 15 s / 5 s | 19.6 / 18.1 / 17.8 s | 0 of 6 | 5.00 / 5.01 s | 9.99 s | 0.2/s |
+  | 10 s / 3 s | 11.5 / 11.6 / 13.0 s | 0 of 6 | 3.00 / 3.08 s | 6.92 s | 0.33/s |
+
+  - All 12 kills: attempt 1 `LEASE_EXPIRED`, attempt 2 on the other worker, reaped → rerun 0.1–2.0 s. All 4 × 30,006 runs in the load phase succeeded, with 0 extra attempts and 0 lost heartbeats.
+  - Recovery ≈ lease + up to one reaper interval (5 s) + < 1 s, as predicted.
+  - The 11.95 s max at 30 s / 10 s: the histogram shows 6 of 30 renewals in the 11–12 s bucket, one per long job, so one ~2 s stall hit all 6 jobs at the same moment. It did not repeat in the other three runs, where load added at most 0.08 s. Cause not proven; it is the largest stall seen, and every setting tested survives it.
+- **Decision:** lease **20 s**, heartbeat **5 s** (4 beats per lease).
+  - Meets "< 30 s" with room: worst measured recovery 23.8 s, worst case by design 20 + 5 + ~1 = 26 s.
+  - Tolerates a stall of about 15 s (3 missed beats) before a healthy job can be taken over. That is about 7× the worst stall we saw.
+  - 15 s / 5 s recovers ~5 s faster but halves the stall budget (10 s), which is close to a long GC or a paused VM. 10 s / 3 s leaves only ~7 s and costs 3.3× the writes of the old setting. The few seconds of recovery are not worth that risk.
+  - Write cost: 0.2 UPDATEs/s per running job. A worker full of long jobs (8 slots) writes 1.6/s, which is noise next to the ~700 runs/s the DB handles (ADR-011).
+- **Trade-off (lease):** twice the heartbeat writes of 30 s / 10 s, and a stall longer than ~15 s now causes a takeover. That is safe, because fencing throws the slow worker's result away, but the job runs twice. Jobs must stay idempotent, as already required.
 - **Trade-off (session timeout):** a 10 s session means a worker frozen for more than 10 s (long GC, a paused VM) is dropped from the group and its partitions move. That is safe, because the run's lease and fencing still decide who owns the run. But it causes extra rebalances on a flaky network.
 
 ### ADR-010: One topic vs a topic per priority
@@ -162,17 +197,36 @@ One entry per decision, written when it is made. Each answers: problem, options,
   | 800/s (794 delivered), 10 ms jobs: scheduler-bound | **0.86 s / 1.60 s** (was 3.5 s / 9.9 s) | 15.8 s / 24.1 s (was 11.3 s / 17.7 s) | 571/s (was 619/s) |
 
   - Worker-bound, the case that failed: HIGH p99 dropped from 63 s to 0.71 s, about 89× better. Its own topic gets it past the Kafka backlog, and the reserved slots get it past full workers. NORMAL p99 stayed about the same. Throughput stayed about the same (106 vs 109/s), so the 2 reserved slots per worker cost nothing visible at this load.
-  - Scheduler-bound: HIGH p99 also went from 9.9 s to 1.6 s, because the part of its wait that used to be in Kafka is gone. **Open:** NORMAL got worse here (p99 17.7 → 24.1 s, processed 619 → 571/s). It is unexplained: the delivered rate also differed (777 vs 794/s), this is one run each, and the load is above the 500/s target where the scheduler is the known bottleneck (ADR-008). Re-check after the ADR-008 fix before drawing a conclusion.
+  - Scheduler-bound: HIGH p99 also went from 9.9 s to 1.6 s, because the part of its wait that used to be in Kafka is gone. **Open:** NORMAL got worse here (p99 17.7 → 24.1 s, processed 619 → 571/s). It is unexplained: the delivered rate also differed (777 vs 794/s), this is one run each, and the load is above the 500/s target where the scheduler is the known bottleneck (ADR-008). Re-check after the ADR-008 fix before drawing a conclusion. **Answered (ADR-008):** after the scheduler fix, the same 800/s run gave NORMAL p99 12.8 s and 679/s processed, so the slowdown was the scheduler ceiling, not the topic split.
+  - **Cost of the reserve, now visible:** in an all-NORMAL run at 1,000/s, NORMAL could use only 12 of 16 slots, which capped it at about 500/s on this laptop (ADR-008 data). The reserve is the price of HIGH p99 < 1 s. It leaves 25 % of slots idle when there is no HIGH work.
 - **Decision:** one topic per priority, plus a HIGH reserve of `worker.high-reserve` (2) of `worker.handler-threads` (8) slots, enforced by `HandlerSlots` (two semaphores). The scheduler picks the topic from `run.priority`. Each topic has its own listener and consumer threads (`worker.consumers.high/normal/low` = 2/3/1). Runs still in the old `jobs` topic at deploy time need no migration: their QUEUED lease expires, and the reaper sends them back through the new topics.
 - **Trade-off:** more topics and listener containers. The reserve leaves up to 2 slots per worker idle when there is no HIGH work. Strict priority could starve LOW under constant HIGH load; the reserve caps that, because NORMAL/LOW keep `slots − 2`.
 
 ### ADR-011: Kafka partitions vs worker count
-- **Experiment:** scale workers from 1 to 12.
-- **Measure:** throughput per worker count.
+- **Experiment:** scale workers from 1 to 6 (`scripts/drain-test.ps1`). Each run inserts a backlog of 30,000 due runs of 10 ms in one SQL statement (no API or k6), then times the drain. 12 partitions per topic, 3 NORMAL consumers per worker, 8 handler slots per worker. Everything runs on one laptop.
+- **Measure:** throughput = runs ÷ drain time (exact, from Postgres). Per-run averages from Prometheus. Idle consumers from `kafka-consumer-groups --describe --members`.
 - **How to decide:** find where throughput stops growing, and whether partitions or the database is the limit.
-- **Data:** _TBD_
-- **Decision:** _TBD_
-- **Trade-off:** _TBD_
+- **Data (2026-12-08):**
+
+  | Workers | Throughput | Per worker | Slot hold avg | Claim avg | Scheduler poll avg | Peak host CPU | Consumers (0 partitions) |
+  |---|---|---|---|---|---|---|---|
+  | 1 | 327 runs/s | 327 | 14.9 ms | 1.38 ms | 6.89 ms | 44 % | 6 (0) |
+  | 2 | 636 runs/s | 318 | 15.98 ms | 2.04 ms | 105 ms | 50 % | 12 (0) |
+  | 3 | 724 runs/s | 241 | 19.82 ms | 3.66 ms | 223 ms | 62 % | 18 (0) |
+  | 4 | 679 runs/s | 170 | 20.83 ms | 3.83 ms | 500 ms | 63 % | 24 (0) |
+  | 6 | 763 runs/s | 127 | 30.79 ms | 7.97 ms | 324 ms | 75 % | 36 (6) |
+
+  - Every run: 30,000 of 30,000 succeeded, 0 extra attempts. Nacks ≈ 0.
+  - The script's "scheduler queued/s" read the same 545.45 in every run. That is a 1-minute rate window over a ~40–90 s burst, not a real rate, so it is left out.
+- **Result:**
+  - 1 → 2 workers is close to linear (327 → 636). From 3 workers throughput stays flat at ~680–760 runs/s.
+  - The per-run cost rises with worker count: slot hold goes from 14.9 to 30.8 ms for the same 10 ms job, and claim goes from 1.4 to 8.0 ms. Scheduler poll time rises as well. All workers share one resource, so it is the limit: the one Postgres, on one laptop CPU.
+  - Partitions are not the limit yet. At 6 workers, 18 NORMAL consumers share 12 partitions, so 6 consumers sit idle, but throughput was already flat before that point.
+- **Decision:**
+  - Keep 12 partitions per topic and the default of 2 workers in compose.
+  - Scale-out rule: workers × NORMAL consumers ≤ 12. With 3 consumers per worker, that is at most 4 workers before consumers sit idle. Past that, raise partitions first (partitions can be added but not removed).
+  - The next limit is the database round trips per run (claim, start attempt, heartbeat, finish), not Kafka.
+- **Trade-off:** more partitions cost little now but fix the max useful consumer count for good. On this one host, more workers add DB contention, not throughput. A real cluster with Postgres on its own host would move the plateau. Those numbers are not measured here, so this ADR does not claim them.
 
 ### ADR-012: Default job timeout
 - **Experiment:** run real job types and read p99 duration in Grafana.
@@ -231,7 +285,7 @@ One entry per decision, written when it is made. Each answers: problem, options,
 - **Context:** a lease (ADR-004) must stay alive while a long job runs, and FR-4 says a cancelled running job must stop "at the next checkpoint".
 - **Options:** (a) a separate scheduled heartbeat thread per worker that extends every lease it holds; (b) the thread already waiting on the handler wakes every heartbeat interval and extends this run's lease; (c) handlers poll an `isCancelled()` flag themselves.
 - **Reasoning:** (b) needs no shared registry of in-flight runs, and it reuses the fenced `WHERE lease_owner = ? AND attempt_count = ?`. When that update matches 0 rows, the run is no longer ours: it was cancelled (cancel clears the owner) or the lease was taken over. One query answers both "keep alive" and "should I stop?". (c) relies on every handler author remembering to check.
-- **Decision:** `RunExecutor` waits on the handler in heartbeat-sized slices. After each slice it either times out (`TIMED_OUT`), extends the lease, or interrupts the handler and records `ABANDONED`. A DB error during a heartbeat counts as "still ours" and is retried next beat. With 30 s lease / 10 s beat, two missed beats are survivable.
+- **Decision:** `RunExecutor` waits on the handler in heartbeat-sized slices. After each slice it either times out (`TIMED_OUT`), extends the lease, or interrupts the handler and records `ABANDONED`. A DB error during a heartbeat counts as "still ours" and is retried next beat. With the 20 s lease / 5 s beat chosen in ADR-009, three missed beats are survivable.
 - **Trade-off:** stopping relies on the handler responding to interrupts. Blocking I/O that ignores interrupts keeps running, but its result is still discarded by the fenced completion. Cancel latency is up to one heartbeat interval (10 s). The lease and heartbeat values are tuned in ADR-009.
 - **Verified:** with a 2 s lease and 300 ms beat, a 4 s job kept its lease (`lease_expires_at` moved forward) and succeeded with 1 attempt. Cancelling a running 30 s job recorded `ABANDONED` within 3 s (`JobApiTest`).
 

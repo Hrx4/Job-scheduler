@@ -54,8 +54,8 @@ public class RunExecutor {
     public RunExecutor(JobRepository jobs, RunRepository runs, AttemptRepository attempts,
                        HandlerRegistry handlers, Backoff backoff, ObjectMapper mapper, TransactionTemplate tx,
                        MeterRegistry meters,
-                       @Value("${jobs.lease-seconds:30}") int leaseSeconds,
-                       @Value("${jobs.heartbeat-interval-ms:10000}") long heartbeatIntervalMs) {
+                       @Value("${jobs.lease-seconds:20}") int leaseSeconds,
+                       @Value("${jobs.heartbeat-interval-ms:5000}") long heartbeatIntervalMs) {
         this.jobs = jobs;
         this.runs = runs;
         this.attempts = attempts;
@@ -68,6 +68,10 @@ public class RunExecutor {
         this.heartbeatNanos = TimeUnit.MILLISECONDS.toNanos(heartbeatIntervalMs);
         // Create every series at 0 now. A series born at its first event loses that event in rate()/increase():
         // Prometheus first sees it already at N and treats N as the start value (measured: a 101-job burst showed as ~1).
+        LatencyTimers.lease(meters, "job_heartbeat_gap");
+        for (String result : new String[] {"ok", "lost", "error"}) {
+            meters.counter("job_heartbeats_total", "result", result);
+        }
         for (String type : handlers.types()) {
             LatencyTimers.slow(meters, "job_start_delay", "type", type);
             meters.counter("job_results_discarded_total", "type", type);
@@ -122,6 +126,7 @@ public class RunExecutor {
             return Result.failed(e);
         }
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(job.timeoutSeconds());
+        long[] lastRenewal = {System.nanoTime()};   // the claim set the lease just before this
         try {
             while (true) {
                 long remaining = deadline - System.nanoTime();
@@ -133,7 +138,7 @@ public class RunExecutor {
                     future.get(Math.min(remaining, heartbeatNanos), TimeUnit.NANOSECONDS);
                     return Result.SUCCESS;
                 } catch (TimeoutException slice) {
-                    if (System.nanoTime() < deadline && !heartbeat(run, workerId)) {
+                    if (System.nanoTime() < deadline && !heartbeat(run, workerId, lastRenewal)) {
                         future.cancel(true);
                         return new Result(AttemptOutcome.ABANDONED,
                                 "Stopped: run was cancelled or its lease was taken over", false);
@@ -150,10 +155,21 @@ public class RunExecutor {
     }
 
     /** True = still ours. A DB error counts as still ours: retry next beat; the lease covers 3 missed beats. */
-    private boolean heartbeat(JobRun run, String workerId) {
+    private boolean heartbeat(JobRun run, String workerId, long[] lastRenewal) {
         try {
-            return runs.extendLease(run.id(), workerId, run.attemptCount(), leaseSeconds);
+            boolean ours = runs.extendLease(run.id(), workerId, run.attemptCount(), leaseSeconds);
+            if (ours) {
+                // Gap between two lease renewals, measured after the UPDATE returns, so it includes DB and pool
+                // wait. If a gap ever exceeds the lease, the reaper may take a healthy run: lease − max gap is
+                // the safety margin (ADR-009).
+                long now = System.nanoTime();
+                LatencyTimers.lease(meters, "job_heartbeat_gap").record(Duration.ofNanos(now - lastRenewal[0]));
+                lastRenewal[0] = now;
+            }
+            meters.counter("job_heartbeats_total", "result", ours ? "ok" : "lost").increment();
+            return ours;
         } catch (DataAccessException e) {
+            meters.counter("job_heartbeats_total", "result", "error").increment();
             log.warn("Heartbeat failed, will retry: {}", e.getMessage());
             return true;
         }

@@ -18,7 +18,15 @@ public final class LatencyTimers {
     private static final Duration[] SLOW = millis(10, 50, 100, 250, 500, 1000, 2000, 5000, 10_000, 30_000,
             60_000, 300_000, 900_000);
 
+    /** For lease renewals: edges around the heartbeat and lease lengths we test (ADR-009). */
+    private static final Duration[] LEASE = millis(1000, 2000, 3000, 4000, 5000, 6000, 8000, 10_000, 11_000,
+            12_000, 15_000, 20_000, 30_000, 60_000);
+
     private LatencyTimers() {
+    }
+
+    public static Timer lease(MeterRegistry registry, String name, String... tags) {
+        return build(registry, name, LEASE, tags);
     }
 
     public static Timer fast(MeterRegistry registry, String name, String... tags) {

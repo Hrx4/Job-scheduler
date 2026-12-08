@@ -8,6 +8,10 @@ spring:
     url: ${DB_URL:jdbc:postgresql://localhost:5433/jobs}
     username: ${DB_USER:jobs}
     password: ${DB_PASSWORD:jobs}
+  task:
+    scheduling:
+      pool:
+        size: 3   # poller, reaper, backlog gauges each get a thread; with 1 a long poll drain would stall the reaper
   kafka:
     bootstrap-servers: ${KAFKA_BOOTSTRAP:localhost:9092}
     producer:
@@ -18,7 +22,8 @@ spring:
         enable.idempotence: true
 
 scheduler:
-  poll-interval-ms: 500
+  poll-interval-ms: 500        # sleep between ticks when idle; a full batch polls again at once (ADR-008)
+  max-drain-ms: 5000           # cap on back-to-back full batches in one tick
   batch-size: 500
   queued-lease-seconds: 60
   reaper-interval-ms: 5000

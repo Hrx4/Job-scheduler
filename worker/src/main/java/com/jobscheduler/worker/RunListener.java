@@ -59,7 +59,7 @@ public class RunListener {
     private final ExecutorService pool;
 
     public RunListener(RunRepository runs, RunExecutor executor, WorkerIdentity identity, MeterRegistry meters,
-                       @Value("${jobs.lease-seconds:30}") int leaseSeconds,
+                       @Value("${jobs.lease-seconds:20}") int leaseSeconds,
                        @Value("${worker.handler-threads:8}") int handlerThreads,
                        @Value("${worker.high-reserve:2}") int highReserve,
                        @Value("${worker.slot-wait-ms:2000}") long slotWaitMs) {

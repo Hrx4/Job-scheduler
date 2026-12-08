@@ -39,8 +39,8 @@ worker:
   slot-wait-ms: 2000           # when all handler threads are busy, wait this long for one before nacking (ADR-021)
 
 jobs:
-  lease-seconds: 30            # claim lease; each heartbeat pushes it this far ahead
-  heartbeat-interval-ms: 10000 # 3 beats per lease, so one or two missed beats are survivable
+  lease-seconds: 20            # claim lease; each heartbeat pushes it this far ahead (ADR-009)
+  heartbeat-interval-ms: 5000  # 4 beats per lease: a stall of up to ~15 s is survivable
   retry:
     base-ms: 10000
     cap-ms: 600000

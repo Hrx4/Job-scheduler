@@ -18,7 +18,7 @@ import org.springframework.transaction.support.TransactionTemplate;
  * QUEUED (publish lost) or RUNNING (worker died) -> PENDING, or DEAD if that was the last attempt.
  * The DuePoller then re-queues PENDING runs as usual, so recovery needs no extra delivery path.
  *
- * <p>Worst case from worker crash to rerun: lease (30 s from the last heartbeat) + reaper interval (5 s)
+ * <p>Worst case from worker crash to rerun: lease (20 s from the last heartbeat) + reaper interval (5 s)
  * + poll interval (0.5 s) + Kafka delivery. Measured with scripts/chaos-kill-worker.ps1 (ADR-009).
  */
 @Component

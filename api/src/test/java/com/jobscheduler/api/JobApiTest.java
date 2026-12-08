@@ -56,6 +56,8 @@ class JobApiTest {
     TestRestTemplate rest;
     @Autowired
     org.springframework.jdbc.core.JdbcTemplate jdbc;
+    @Autowired
+    io.micrometer.core.instrument.MeterRegistry meters;
 
     @Test
     void oneTimeJobRunsToSuccess() {
@@ -139,6 +141,12 @@ class JobApiTest {
 
         await().atMost(10, SECONDS).until(() -> latestRun(jobId).path("status").asText().equals("SUCCEEDED"));
         assertThat(firstRun(jobId).get("attempts")).hasSize(1);
+
+        // Metrics for ADR-009: renewals were counted, and no gap between them came near the 2 s lease.
+        assertThat(meters.counter("job_heartbeats_total", "result", "ok").count()).isGreaterThan(0);
+        var gap = meters.get("job_heartbeat_gap").timer();
+        assertThat(gap.count()).isGreaterThan(0);
+        assertThat(gap.max(SECONDS)).isLessThan(2.0);
     }
 
     @Test
