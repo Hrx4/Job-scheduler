@@ -18,13 +18,22 @@ import org.springframework.stereotype.Component;
 @Component
 public class HttpCallbackHandler implements JobHandler {
 
+    static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(5);
+    static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(30);
+
     private final HttpClient client = HttpClient.newBuilder()
-            .connectTimeout(Duration.ofSeconds(5))
+            .connectTimeout(CONNECT_TIMEOUT)
             .build();
 
     @Override
     public String type() {
         return "HTTP_CALLBACK";
+    }
+
+    /** The handler bounds itself at connect + request = 35 s (measured: a hung server fails at 30.007 s). */
+    @Override
+    public int defaultTimeoutSeconds() {
+        return 60;
     }
 
     @Override
@@ -41,7 +50,7 @@ public class HttpCallbackHandler implements JobHandler {
         }
         JsonNode body = p.path("body");
         HttpRequest request = HttpRequest.newBuilder(uri)
-                .timeout(Duration.ofSeconds(30))
+                .timeout(REQUEST_TIMEOUT)
                 .header("Content-Type", "application/json")
                 .header("Idempotency-Key", ctx.idempotencyKey())
                 .POST(HttpRequest.BodyPublishers.ofString(body.isMissingNode() ? "{}" : body.toString()))

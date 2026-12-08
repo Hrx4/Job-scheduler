@@ -18,6 +18,12 @@ public class SendEmailHandler implements JobHandler {
         return "SEND_EMAIL";
     }
 
+    /** One provider call, same class as an HTTP callback (measured p99 0.3 s for the stub). */
+    @Override
+    public int defaultTimeoutSeconds() {
+        return 60;
+    }
+
     @Override
     public void handle(JobContext ctx) throws Exception {
         if (!ctx.payload().hasNonNull("to")) {

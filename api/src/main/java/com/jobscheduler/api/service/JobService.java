@@ -45,7 +45,6 @@ public class JobService {
 
     static final int MAX_PAYLOAD_BYTES = 64 * 1024;
     static final int DEFAULT_MAX_RETRIES = 3;
-    static final int DEFAULT_TIMEOUT_SECONDS = 300;
     static final int MAX_PAGE = 200;
 
     private final JobRepository jobs;
@@ -122,7 +121,7 @@ public class JobService {
         Priority priority = req.priority() == null ? Priority.NORMAL : req.priority();
         Job job = new Job(UUID.randomUUID(), idempotencyKey, hash, req.type(), payload, cron, zone, priority,
                 Objects.requireNonNullElse(req.maxRetries(), DEFAULT_MAX_RETRIES),
-                Objects.requireNonNullElse(req.timeoutSeconds(), DEFAULT_TIMEOUT_SECONDS),
+                req.timeoutSeconds() != null ? req.timeoutSeconds() : handlers.get(req.type()).defaultTimeoutSeconds(),
                 JobStatus.ACTIVE, Times.now());
 
         if (!jobs.insertIfAbsent(job)) {

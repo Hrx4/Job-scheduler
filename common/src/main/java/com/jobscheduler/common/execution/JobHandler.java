@@ -13,4 +13,13 @@ public interface JobHandler {
     String type();
 
     void handle(JobContext ctx) throws Exception;
+
+    /**
+     * Job timeout used when a submit request gives none (ADR-012). A handler with its own bound (an HTTP
+     * request timeout) should return a bit more than that bound, so its clearer error fires first and the
+     * job timeout is only a backstop. A hung job holds a handler slot until this fires.
+     */
+    default int defaultTimeoutSeconds() {
+        return 300;
+    }
 }

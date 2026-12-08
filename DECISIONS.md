@@ -19,7 +19,7 @@ One entry per decision, written when it is made. Each answers: problem, options,
 | 009 | Lease length and heartbeat interval | Accepted (measured) |
 | 010 | One topic vs a topic per priority | Accepted (measured): topic per priority + 2 slots reserved for HIGH |
 | 011 | Kafka partitions vs worker count | Accepted (measured) |
-| 012 | Default job timeout | Open: needs experiment |
+| 012 | Default job timeout | Accepted (measured) |
 | 013 | `attempt_base` instead of resetting `attempt_count` on requeue | Accepted |
 | 014 | Idempotency key stores a request hash; reuse with a different body is 409 | Accepted |
 | 015 | Plain JDBC (`NamedParameterJdbcTemplate`), not JPA | Accepted |
@@ -232,9 +232,28 @@ One entry per decision, written when it is made. Each answers: problem, options,
 - **Experiment:** run real job types and read p99 duration in Grafana.
 - **Measure:** p99 `job_attempt_duration_seconds` per job type.
 - **How to decide:** set the timeout to a few times p99, not a guess. The current default of 300 s is a placeholder.
-- **Data:** _TBD_
-- **Decision:** _TBD_
-- **Trade-off:** _TBD_
+- **Data (2026-12-08, `scripts/timeout-test.ps1`, 2 workers):** durations are exact, from `job_attempt`. HTTP_CALLBACK calls a local go-httpbin container, never the internet.
+
+  | Case | Job timeout | Outcome | n | p50 | p99 | max |
+  |---|---|---|---|---|---|---|
+  | HTTP_CALLBACK → 200 | 300 s | SUCCEEDED | 300 | 0.005 s | 0.025 s | 0.138 s |
+  | SEND_EMAIL (stub: 100 ms sleep) | 300 s | SUCCEEDED | 300 | 0.105 s | 0.298 s | 0.307 s |
+  | GENERATE_REPORT, 100 ms | 300 s | SUCCEEDED | 300 | 0.103 s | 0.109 s | 0.115 s |
+  | HTTP_CALLBACK, server hangs 60 s | 300 s | FAILED `HttpTimeoutException` | 3 | 30.007 s | | 30.008 s |
+  | HTTP_CALLBACK, connection refused | 300 s | FAILED `ConnectException` | 3 | 0.012 s | | 0.014 s |
+  | HTTP_CALLBACK → 503 | 300 s | FAILED (retryable) | 3 | 0.005 s | | 0.006 s |
+  | GENERATE_REPORT hangs | 10 s | TIMED_OUT | 3 | 10.004 s | | 10.007 s |
+  | GENERATE_REPORT hangs | 20 s | TIMED_OUT | 3 | 20.003 s | | 20.007 s |
+
+  - The job timeout fires within 7 ms of its value, and the slot is freed (`worker_handler_slots_busy` 0 afterwards).
+  - For HTTP_CALLBACK the handler's own 30 s request timeout always wins, so the 300 s job timeout was dead config for it. A hung server costs 30 s, not 300 s.
+  - All earlier load-test history (793,426 successful GENERATE_REPORT attempts) agrees: 10 ms jobs p99 28.9 ms. It has 14 attempts of 10 ms jobs that "took" 660–1,901 s. All are from the runs the laptop froze in Modern Standby (ADR-021, load-250-125136). The VM was suspended, so the wall-clock time grew while the JVM's monotonic clock did not. They are not job times and are excluded.
+  - **Limit of this data:** SEND_EMAIL and GENERATE_REPORT are stubs (their time is a sleep), so their p99 is platform overhead (~5–200 ms under load), not a real provider or a real report. Only HTTP_CALLBACK does real I/O.
+- **Decision:** a per-type default instead of one global number: `JobHandler.defaultTimeoutSeconds()`, used when a submit has no `timeoutSeconds`. An explicit value always wins.
+  - HTTP_CALLBACK **60 s**: the handler bounds itself at connect 5 s + request 30 s = 35 s. 60 s keeps the clearer `HttpTimeoutException` firing first; the job timeout is only a backstop for a handler bug.
+  - SEND_EMAIL **60 s**: one provider call, the same class as a callback. 200× the measured p99, generous for a real provider.
+  - GENERATE_REPORT **300 s** (interface default, unchanged): its length is set by the caller, and there is no real report to measure. Callers who know their report length should pass `timeoutSeconds`.
+- **Trade-off:** a hung job holds a handler slot (1 of 8 per worker, ADR-010) until the timeout fires. Lowering callbacks/emails from 300 s to 60 s cuts that loss 5×. A slow-but-legal provider call over 60 s would now be TIMED_OUT and retried. With idempotency keys that is safe, but it is wasted work, so a type with longer calls should override the default. The report default stays a placeholder until there is a real report handler to measure.
 
 ---
 

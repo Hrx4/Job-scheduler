@@ -129,6 +129,28 @@ class JobApiTest {
     }
 
     @Test
+    void timeoutDefaultsPerJobTypeAndCanBeOverridden() {
+        // ADR-012: callers that give no timeout get the handler's default; an explicit value always wins.
+        String email = post("/api/v1/jobs", null, """
+                {"type": "SEND_EMAIL", "payload": {"to": "a@example.com"},
+                 "schedule": {"kind": "ONCE", "runAt": "%s"}}""".formatted(inOneHour())).getBody().get("jobId").asText();
+        String callback = post("/api/v1/jobs", null, """
+                {"type": "HTTP_CALLBACK", "payload": {"url": "http://localhost:1/"},
+                 "schedule": {"kind": "ONCE", "runAt": "%s"}}""".formatted(inOneHour())).getBody().get("jobId").asText();
+        String report = post("/api/v1/jobs", null, """
+                {"type": "GENERATE_REPORT", "payload": {},
+                 "schedule": {"kind": "ONCE", "runAt": "%s"}}""".formatted(inOneHour())).getBody().get("jobId").asText();
+        String explicit = post("/api/v1/jobs", null, """
+                {"type": "SEND_EMAIL", "payload": {"to": "a@example.com"}, "timeoutSeconds": 7,
+                 "schedule": {"kind": "ONCE", "runAt": "%s"}}""".formatted(inOneHour())).getBody().get("jobId").asText();
+
+        assertThat(get("/api/v1/jobs/" + email).getBody().get("timeoutSeconds").asInt()).isEqualTo(60);
+        assertThat(get("/api/v1/jobs/" + callback).getBody().get("timeoutSeconds").asInt()).isEqualTo(60);
+        assertThat(get("/api/v1/jobs/" + report).getBody().get("timeoutSeconds").asInt()).isEqualTo(300);
+        assertThat(get("/api/v1/jobs/" + explicit).getBody().get("timeoutSeconds").asInt()).isEqualTo(7);
+    }
+
+    @Test
     void heartbeatKeepsLeaseAliveForJobLongerThanTheLease() {
         // 4 s job, 2 s lease: without heartbeats the lease would expire mid-run.
         String jobId = post("/api/v1/jobs", null, """

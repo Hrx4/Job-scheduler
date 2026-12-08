@@ -100,5 +100,13 @@ services:
     deploy:
       replicas: 2   # scale with: docker compose --profile apps up -d --scale worker=4
 
+  # Local HTTP target for HTTP_CALLBACK experiments (ADR-012): /status/200, /delay/60, ...
+  # Start with: docker compose --profile tools up -d httpbin
+  httpbin:
+    profiles: [tools]
+    image: mccutchen/go-httpbin:v2.15.0
+    environment:
+      MAX_DURATION: 120s   # allow /delay/60, longer than the handler's 30 s request timeout
+
 volumes:
   pgdata:

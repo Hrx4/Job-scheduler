@@ -46,6 +46,8 @@ powershell -File scripts/load-test.ps1 -Rate 250 -HighPct 5   # priority mix, st
 powershell -File scripts/drain-test.ps1 -Workers 3        # drain 30k queued runs with N workers (ADR-011)
 powershell -File scripts/chaos-kill-worker.ps1            # kill a worker mid-job, time crash recovery
 powershell -File scripts/lease-test.ps1 -Lease 20 -HeartbeatMs 5000   # recovery + false takeovers per lease (ADR-009)
+docker compose --profile tools up -d httpbin              # local HTTP target for callback tests
+powershell -File scripts/timeout-test.ps1                 # durations per type + what each hang costs (ADR-012)
 mvn -pl worker test -Dtest=LockBenchmarkTest -Dbenchmark=true -Dsurefire.failIfNoSpecifiedTests=false
                                                           # Postgres lease vs Redis lock (ADR-007)
 docker compose --profile apps down                        # stop (add -v to wipe the database)
